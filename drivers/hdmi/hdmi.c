@@ -9,6 +9,7 @@
 #include "pico/time.h"
 #include "pico/multicore.h"
 #include "hardware/clocks.h"
+#include "hardware/structs/busctrl.h"
 
 //PIO параметры
 static uint offs_prg0 = 0;
@@ -543,6 +544,16 @@ static inline bool hdmi_init() {
     sm_config_set_clkdiv(&c_c, clock_get_hz(clk_sys) / 252000000.0f);
     pio_sm_init(PIO_VIDEO, SM_video, offs_prg0, &c_c);
     pio_sm_set_enabled(PIO_VIDEO, SM_video, true);
+
+    /* The TMDS stream is fed by DMA with almost no slack (the SM_video FIFO
+     * holds about two pixels, and the PIO clock pair is side-set by the same
+     * SM, so an underrun stops the HDMI clock: sync loss without snow).
+     * channel_config_set_high_priority() below only orders DMA channels among
+     * themselves; it does not help against the CPUs on the bus fabric.  With
+     * core0 running the cartridge flat out (z0p2: from flash, no PSRAM) the
+     * DMA read/write masters lost arbitration often enough to underrun.  Give
+     * the DMA masters priority on the bus fabric, as pico_shared's HDMI does. */
+    busctrl_hw->priority = BUSCTRL_BUS_PRIORITY_DMA_W_BITS | BUSCTRL_BUS_PRIORITY_DMA_R_BITS;
 
     //настройки DMA
     dma_lines[0] = &conv_color[1024];

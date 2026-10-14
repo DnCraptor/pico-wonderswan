@@ -19,11 +19,18 @@ set(PICO_BOARD_HEADER_DIRS ${CMAKE_CURRENT_LIST_DIR}/boards)
 # Select platform and board before pico_sdk_import.cmake, as in Watara/Gamate.
 #set(PICO_PLATFORM "rp2040" CACHE STRING "Chip type")
 set(PICO_PLATFORM "rp2350" CACHE STRING "Chip type")
-set(PICO_BOARD "murmulator" CACHE STRING "Board type")
+#set(PICO_BOARD "murmulator" CACHE STRING "Board type")
 #set(PICO_BOARD "murmulator2" CACHE STRING "Board type")
 #set(PICO_BOARD "olimex-pico-pc" CACHE STRING "Board type")
 #set(PICO_BOARD "waveshare_rp2040_pizero" CACHE STRING "Board type")
-#set(PICO_BOARD "waveshare_rp2350_pizero" CACHE STRING "Board type")
+set(PICO_BOARD "waveshare_rp2350_pizero" CACHE STRING "Board type")
+if(${PICO_BOARD} MATCHES "waveshare_rp2350_pizero")
+    # Waveshare RP2350-PiZero (z0p2): HDMI on GPIO32..39, sound through an
+    # I2S module (PCM5102A) on GP10..12, USB keyboard; no AY chip.
+    set(HDMI ON CACHE BOOL "Enable HDMI display" FORCE)
+    set(I2S ON CACHE BOOL "Enable I2S sound" FORCE)
+    set(HWAY OFF CACHE BOOL "Enable hardware AY-3-8910 / PCM DAC output" FORCE)
+endif()
 include(pico_sdk_import.cmake)
 
 project(wonderswan C CXX ASM)

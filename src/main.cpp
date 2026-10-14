@@ -86,7 +86,14 @@ semaphore vga_start_semaphore;
 
 volatile bool ws_backplane_enabled = false;
 volatile bool ws_backplane_portrait = false;
+#if PICO_RP2350 && ZERO
+/* z0p2: the backplane rows are read from flash in the HDMI scanline IRQ while
+   core0 runs the cartridge from flash (no PSRAM); HDMI keeps sync only with
+   the backplane off. It can still be switched on (F11 / menu). */
+uint8_t backplane_mode = 1;   // 0=Auto (.ws only), 1=Off
+#else
 uint8_t backplane_mode = 0;   // 0=Auto (.ws only), 1=Off
+#endif
 
 alignas(4) uint8_t SCREEN1[144][224];
 alignas(4) uint8_t SCREEN2[144][224];
@@ -471,6 +478,24 @@ static void set_flash_timing_for_clock(uint32_t sys_hz);
 static bool temporary_flash_reclock(uint32_t target_khz);
 static void menu(bool game_loaded);
 
+#if PICO_RP2350 && ZERO
+/* flash_range_erase/program end with the boot-time XIP setup (QSPI clock =
+   clk_sys / 2) and flush the XIP cache, so the first fetch back in flash code
+   would run the flash far too fast at 378 MHz. Erase, program and restore the
+   runtime QMI timing from RAM, before any flash code runs again. */
+static void __no_inline_not_in_flash_func(flash_write_sector_keep_qmi)(uint32_t offs, const uint8_t *data) {
+    const uint32_t timing = qmi_hw->m[0].timing;
+    const uint32_t rfmt   = qmi_hw->m[0].rfmt;
+    const uint32_t rcmd   = qmi_hw->m[0].rcmd;
+    flash_range_erase(offs, FLASH_SECTOR_SIZE);
+    flash_range_program(offs, data, FLASH_SECTOR_SIZE);
+    qmi_hw->m[0].timing = timing;
+    qmi_hw->m[0].rfmt   = rfmt;
+    qmi_hw->m[0].rcmd   = rcmd;
+    __asm volatile ("dsb; isb" ::: "memory");
+}
+#endif
+
 bool filebrowser_loadfile(const char pathname[256], bool show_ui = true) {
     UINT bytes_read = 0;
 
@@ -534,7 +559,9 @@ bool filebrowser_loadfile(const char pathname[256], bool show_ui = true) {
             return false;
         }
 
-        const uint32_t flash_size = detect_flash_size_bytes();
+        /* Keep the top 512 KB of the flash untouched: pico-launcher lives in
+           the last 260 KB. */
+        const uint32_t flash_size = detect_flash_size_bytes() - (512u << 10);
         if (FLASH_TARGET_OFFSET >= flash_size || load_size > flash_size - FLASH_TARGET_OFFSET) {
             if (show_ui) {
                 draw_text(psram_available ? "ERROR: ROM too large for PSRAM/flash!"
@@ -544,7 +571,13 @@ bool filebrowser_loadfile(const char pathname[256], bool show_ui = true) {
             }
             return false;
         }
+#if PICO_RP2350 && ZERO
+/* z0p2: write at the running clock through flash_write_sector_keep_qmi()
+   (from RAM), as pico-watara and pico-lynx do on this board. */
+#define DOWNCLOCK_ALLOWED 0
+#else
 #define DOWNCLOCK_ALLOWED 1
+#endif
 #if DOWNCLOCK_ALLOWED
         const uint32_t original_sys_khz = clock_get_hz(clk_sys) / 1000u;
         const bool need_clock_restore = original_sys_khz > 252000u;
@@ -573,18 +606,11 @@ bool filebrowser_loadfile(const char pathname[256], bool show_ui = true) {
                     (const uint8_t *)(XIP_BASE + flash_target_offset);
                 if (memcmp(flash_data, buffer, sizeof(buffer)) != 0) {
                     const uint32_t ints = save_and_disable_interrupts();
+#if PICO_RP2350 && ZERO
+                    flash_write_sector_keep_qmi(flash_target_offset, buffer);
+#else
                     flash_range_erase(flash_target_offset, FLASH_SECTOR_SIZE);
-#if PICO_RP2350 && ZERO
-                    /* RP2350 flash APIs restore the boot-time XIP setup. Z2 runs
-                       CS0 with a stricter runtime timing, so put that timing back
-                       before executing the next flash operation. */
-                    set_flash_timing_for_clock(clock_get_hz(clk_sys));
-#endif
                     flash_range_program(flash_target_offset, buffer, FLASH_SECTOR_SIZE);
-#if PICO_RP2350 && ZERO
-                    /* flash_range_program() restores XIP once more. Re-apply the
-                       Z2 runtime timing before returning to normal XIP accesses. */
-                    set_flash_timing_for_clock(clock_get_hz(clk_sys));
 #endif
                     restore_interrupts(ints);
 
@@ -1061,6 +1087,8 @@ uint8_t voltage_index = 0; // Auto, 1.50V, 1.60V, 1.65V, 1.70V
 static volatile bool runtime_drivers_ready = false;
 #if PICO_RP2040
 uint8_t frequency_index = 0;
+#elif ZERO
+uint8_t frequency_index = 11; // 504 MHz: HDMI PIO divider is exactly 2 (z0p2)
 #else
 uint8_t frequency_index = 0;
 #endif
@@ -1133,7 +1161,26 @@ static bool temporary_flash_reclock(uint32_t target_khz) {
 
     const uint32_t irq_state = save_and_disable_interrupts();
     if (runtime_drivers_ready) multicore_lockout_start_blocking();
+#if PICO_RP2350
+    /* As in overclock(): the QSPI flash clock is clk_sys / divisor, so the
+       divisor must be raised BEFORE clk_sys goes up and lowered only AFTER it
+       went down. The flash writes in between leave the divisor set for
+       252 MHz (/2); going back to 378 MHz without this ran the flash at
+       189 MHz and the board hung (z0p2). */
+    const uint32_t target_hz = target_khz * 1000u;
+    const bool raising = target_khz > current_khz;
+    if (raising) {
+        set_flash_timing_for_clock(target_hz);
+        wonderswan_qspi_psram_reclock(target_hz);
+    }
+#endif
     const bool res = set_target_sys_clock(target_khz);
+#if PICO_RP2350
+    if (!raising && res) {
+        set_flash_timing_for_clock(target_hz);
+        wonderswan_qspi_psram_reclock(target_hz);
+    }
+#endif
 
     if (runtime_drivers_ready) multicore_lockout_end_blocking();
     restore_interrupts(irq_state);
@@ -1165,11 +1212,20 @@ bool overclock() {
         vreg_set_voltage(VREG_VOLTAGE_1_50);
 #endif
         sleep_ms(33);
+        /* Above ~400 MHz the proven boot timings do not fit the flash
+           (/3 is 168 MHz at 504 MHz, and /4 with RXDELAY 2 samples too
+           early at 126 MHz). Boot at 378 MHz exactly as before, then take
+           the same RAM-resident 378 -> target step as the menu switch. */
+        const uint32_t boot_khz = target_khz < 400000u ? target_khz : 378000u;
         *qmi_m0_timing = 0x60007204;
-        const bool res = set_sys_clock_khz(target_khz, false);
-//.#ifndef ZERO
+        bool res = set_sys_clock_khz(boot_khz, false);
         *qmi_m0_timing = 0x60007303;
-//.#endif
+        if (res && boot_khz != target_khz) {
+            const uint32_t irq_state = save_and_disable_interrupts();
+            set_flash_timing_for_clock(target_khz * 1000u);
+            res = set_target_sys_clock(target_khz);
+            restore_interrupts(irq_state);
+        }
         graphics_set_mode(TEXTMODE_DEFAULT);
         return res;
     }
