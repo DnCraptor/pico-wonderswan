@@ -5,7 +5,17 @@
 #define PIO_VIDEO pio0
 #define PIO_VIDEO_ADDR pio0
 
+/* The TV DAC uses the board's 8 VGA pins (MURMULATOR 1.x: GP6..13,
+   MURMULATOR 2.0 and Olimex PICO-PC: GP12..19). A fixed GP6 on M2 took over
+   the SD card (SCK 6, MOSI 7), PSRAM CS 8 and the I2S pins 9..11. */
+#include "pico.h"
+#ifndef TV_BASE_PIN
+#ifdef VGA_BASE_PIN
+#define TV_BASE_PIN VGA_BASE_PIN
+#else
 #define TV_BASE_PIN (6)
+#endif
+#endif
 
 // TODO: Сделать настраиваемо
 static const uint8_t textmode_palette[16] = {

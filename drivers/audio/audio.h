@@ -49,17 +49,17 @@ typedef struct i2s_config
     uint8_t dma_buf_index;
     uint8_t dma_buf_pending;
     uint8_t volume;
-    /* Glitch-free async output: a small ring of finished PCM blocks fed to the
-       DMA by i2s_dma_pump(). The producer (core0 ws_audio) owns ring_head; the
-       pump (also core0: ws_audio_sync + the frame-pacing wait) owns ring_tail. */
+    /* Glitch-free async output: a small ring of finished PCM blocks. The DMA
+       completion interrupt (DMA_IRQ_1, on the core that called i2s_init) starts
+       the next block at once, so the I2S clocks never stop between blocks.
+       The producer (core0 ws_audio) owns ring_head, the interrupt ring_tail. */
 #define I2S_RING_BLOCKS 4
     uint16_t *dma_ring[I2S_RING_BLOCKS];
     uint16_t *hold_buf;      /* DC-hold block played on underrun (no click) */
     uint16_t  hold_l;
     uint16_t  hold_r;
-    uint8_t  ring_head;
-    uint8_t  ring_tail;
-    uint8_t  ring_fill;
+    volatile uint8_t ring_head;
+    volatile uint8_t ring_tail;
 } i2s_config_t;
 
 
