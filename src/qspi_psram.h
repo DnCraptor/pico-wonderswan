@@ -20,6 +20,8 @@ size_t wonderswan_qspi_rom_capacity(void);
 uintptr_t wonderswan_qspi_aux_base(void);
 bool wonderswan_qspi_set_aux_region(size_t offset, size_t size);
 void wonderswan_qspi_psram_reclock(uint32_t sys_hz);
+void wonderswan_qspi_psram_set_max_mhz(uint32_t mhz);
+uint32_t wonderswan_qspi_psram_clock_hz(void);
 
 #ifdef __cplusplus
 }

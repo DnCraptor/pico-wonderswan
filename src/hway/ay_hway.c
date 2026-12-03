@@ -47,12 +47,12 @@ static inline void hway_wait_to_adjust(uint32_t wait_nops) {
         __asm volatile("nop");
 }
 
+static uint32_t hway_wait_nops;
+
 static void __not_in_flash_func(hway_shift16)(uint16_t data) {
     /* Final working murm386 74HC595 timing: about 30 MHz maximum shift
      * clock, with explicit setup/hold time around every edge. */
-    static uint32_t wait_nops;
-    if (wait_nops == 0)
-        wait_nops = clock_get_hz(clk_sys) / (30000000u * 5u);
+    const uint32_t wait_nops = hway_wait_nops;
 
     gpio_put(HWAY_CLOCK_PIN, 0);
     hway_wait_to_adjust(wait_nops);
@@ -118,7 +118,13 @@ void hway_write_register(unsigned chip, uint8_t reg, uint8_t value) {
     __atomic_store_n(&reg_write_pos, write + 1u, __ATOMIC_RELEASE);
 }
 
+void hway_reclock(void) {
+    hway_wait_nops = clock_get_hz(clk_sys) / (30000000u * 5u);
+    pwm_set_clkdiv(pwm_gpio_to_slice_num(CLK_AY_PIN), (float)clock_get_hz(clk_sys) / 3072000.0f);
+}
+
 void hway_init(void) {
+    hway_wait_nops = clock_get_hz(clk_sys) / (30000000u * 5u);
     gpio_init(HWAY_LATCH_PIN);
     gpio_init(HWAY_CLOCK_PIN);
     gpio_init(HWAY_DATA_PIN);

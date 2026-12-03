@@ -198,6 +198,7 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
 		tinyusb_host
 )
 target_compile_definitions(${PROJECT_NAME} PRIVATE
+        WS_CLOCK_BOARD="${PICO_BOARD}"
 		USE_PS2_KBD
 		USE_NESPAD
 		PSRAM

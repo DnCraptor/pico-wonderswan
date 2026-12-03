@@ -77,7 +77,7 @@ The normal keyboard mapping includes cursor/WASD-style direction controls, `Z`/`
 
 ## File browser and controls
 
-The built-in browser can load `.ws` and `.wsc` images from the available storage devices. `F10` opens the browser and can return to the currently running game without unnecessarily resetting the live emulation state.
+The built-in browser can load `.ws` and `.wsc` images from the available storage devices. `F10` cycles game -> browser -> settings -> game without resetting the live core unless a new cartridge or Demo is selected. With no game loaded, it switches between browser and settings.
 
 Useful runtime hotkeys:
 
@@ -89,12 +89,26 @@ Useful runtime hotkeys:
 | `F7` | Shuffle colors and save |
 | `F8` | Save colors for the current game |
 | `F9` | Restore all defaults |
-| `F10` | File manager |
+| `F10` | Game / browser / settings |
+| `Ctrl+Home` | Reboot and reset only clock overrides |
 | `F11` | Backplane on/off |
 | `F12` | Custom palette editor |
 | `Tab` | Change layer in the palette editor |
 | `Ctrl+F1..F8` | Save state 1..8 |
 | `Alt+F1..F8` | Load state 1..8 |
+
+## Clocks
+
+The settings menu shows the actual CPU and flash clocks. Open `Clocks` to
+select CPU, FLASH limit (RP2350) or divider (RP2040), VREG (RP2350) and
+QSPI PSRAM limit when available. A/Start applies; B/Select or F10 exits and
+saves successfully applied settings. The legacy SPI PSRAM keeps its existing
+initial bus rate. Clock settings are isolated by board, chip and video backend
+in `/.config/wonderswan/<video>/clocks-<board>-<chip>.cfg`.
+
+Boot defaults remain 378 MHz, or 504 MHz on RP2350 PiZero. Hold SELECT at
+startup to reset UI and clock settings, or use Ctrl+Home to reset only clocks.
+All overclock values require hardware-specific validation.
 
 ## Runtime options
 

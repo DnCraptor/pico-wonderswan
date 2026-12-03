@@ -5,7 +5,12 @@
 #include <hardware/vreg.h>
 #include <hardware/clocks.h>
 #include <hardware/sync.h>
+#if PICO_RP2350
 #include <hardware/structs/qmi.h>
+#else
+#include <hardware/structs/ssi.h>
+#include <hardware/structs/vreg_and_chip_reset.h>
+#endif
 #include <hardware/watchdog.h>
 #include <pico/multicore.h>
 #include <pico/flash.h>
@@ -39,6 +44,45 @@ extern "C" {
 extern char __flash_binary_end;
 #define FLASH_TARGET_OFFSET (2u * 1024u * 1024u)
 static uintptr_t rom = XIP_BASE + FLASH_TARGET_OFFSET;
+static bool rom_image_damaged = false;
+#define CLOCKS_RESET_MAGIC 0x5753434cu
+static volatile uint32_t __uninitialized_ram(clocks_reset_magic);
+
+/* Flash SDK helpers restore boot XIP settings; preserve the live registers
+   before returning to code executing at the selected system clock. */
+#if PICO_RP2350
+struct flash_xip_state { uint32_t timing, rfmt, rcmd; };
+static inline __attribute__((always_inline)) flash_xip_state flash_xip_get() {
+    return { qmi_hw->m[0].timing, qmi_hw->m[0].rfmt, qmi_hw->m[0].rcmd };
+}
+static inline __attribute__((always_inline)) void flash_xip_restore(flash_xip_state s) {
+    qmi_hw->m[0].timing = s.timing;
+    qmi_hw->m[0].rfmt = s.rfmt;
+    qmi_hw->m[0].rcmd = s.rcmd;
+    __asm volatile("dsb; isb" ::: "memory");
+}
+#else
+struct flash_xip_state { uint32_t baudr; };
+static inline __attribute__((always_inline)) flash_xip_state flash_xip_get() {
+    return { ssi_hw->baudr };
+}
+static inline __attribute__((always_inline)) void flash_xip_restore(flash_xip_state s) {
+    ssi_hw->ssienr = 0;
+    ssi_hw->baudr = s.baudr;
+    ssi_hw->ssienr = 1;
+}
+#endif
+static void __no_inline_not_in_flash_func(flash_command_keep_xip)(uint8_t *tx, uint8_t *rx, size_t size) {
+    const auto state = flash_xip_get();
+    flash_do_cmd(tx, rx, size);
+    flash_xip_restore(state);
+}
+static void __no_inline_not_in_flash_func(request_clock_reset)() {
+    clocks_reset_magic = CLOCKS_RESET_MAGIC;
+    __dmb();
+    watchdog_reboot(0, 0, 0);
+    while (true) tight_loop_contents();
+}
 
 #if ZERO
 #define detect_flash_size_bytes() (16u << 20)
@@ -49,11 +93,11 @@ static uint32_t detect_flash_size_bytes() {
 
     /* flash_do_cmd() temporarily takes CS0 out of XIP.  Keep both cores and
        local IRQ handlers out of flash until the command has completed. */
-    const uint32_t irq_state = save_and_disable_interrupts();
     multicore_lockout_start_blocking();
-    flash_do_cmd(tx, rx, sizeof(tx));
-    multicore_lockout_end_blocking();
+    const uint32_t irq_state = save_and_disable_interrupts();
+    flash_command_keep_xip(tx, rx, sizeof(tx));
     restore_interrupts(irq_state);
+    multicore_lockout_end_blocking();
 
     /* 9Fh returns manufacturer, memory type and capacity after the command
        byte.  A valid JEDEC capacity byte is log2(size in bytes), e.g. 0x16
@@ -210,6 +254,8 @@ static volatile bool filebrowser_help_close_requested = false;
 static volatile bool filebrowser_return_requested = false;
 static volatile bool filebrowser_can_return_to_game = false;
 static volatile bool filebrowser_resumed_game = false;
+static volatile bool settings_active = false;
+static volatile bool settings_exit_requested = false;
 
 void process_kbd_report(hid_keyboard_report_t const* report, hid_keyboard_report_t const* prev_report) {
     /* printf("HID key report modifiers %2.2X report ", report->modifier);
@@ -266,9 +312,12 @@ void process_kbd_report(hid_keyboard_report_t const* report, hid_keyboard_report
         if (isInReport(report, HID_KEY_F9) && !isInReport(prev_report, HID_KEY_F9))
             palette_all_set_requested = 0;
         if (isInReport(report, HID_KEY_F10) && !isInReport(prev_report, HID_KEY_F10)) {
-            if (filebrowser_active && filebrowser_can_return_to_game)
+            if (settings_active)
+                settings_exit_requested = true;
+            else if (filebrowser_active) {
                 filebrowser_return_requested = true;
-            else if (!filebrowser_active)
+                filebrowser_help_close_requested = true;
+            } else
                 filebrowser_direct_requested = true;
         }
     }
@@ -331,9 +380,11 @@ void process_kbd_report(hid_keyboard_report_t const* report, hid_keyboard_report
     keyboard_bits.right = b9 || b3 || isInReport(report, HID_KEY_ARROW_RIGHT) ||
                           (!palette_editor_active && isInReport(report, HID_KEY_D)) || isInReport(report, HID_KEY_KEYPAD_6);
 
-    altPressed = isInReport(report, HID_KEY_ALT_LEFT) || isInReport(report, HID_KEY_ALT_RIGHT);
-    ctrlPressed = isInReport(report, HID_KEY_CONTROL_LEFT) || isInReport(report, HID_KEY_CONTROL_RIGHT);
+    altPressed = (report->modifier & 0x44u) || isInReport(report, HID_KEY_ALT_LEFT) || isInReport(report, HID_KEY_ALT_RIGHT);
+    ctrlPressed = (report->modifier & 0x11u) || isInReport(report, HID_KEY_CONTROL_LEFT) || isInReport(report, HID_KEY_CONTROL_RIGHT);
 
+    if (ctrlPressed && !altPressed && isInReport(report, HID_KEY_HOME))
+        request_clock_reset();
     if (altPressed && ctrlPressed && isInReport(report, HID_KEY_DELETE)) {
         *(uint32_t *)0x400d000c = 0x60007204;
         set_sys_clock_khz(150000, false);
@@ -478,23 +529,14 @@ static void set_flash_timing_for_clock(uint32_t sys_hz);
 static bool temporary_flash_reclock(uint32_t target_khz);
 static void menu(bool game_loaded);
 
-#if PICO_RP2350 && ZERO
-/* flash_range_erase/program end with the boot-time XIP setup (QSPI clock =
-   clk_sys / 2) and flush the XIP cache, so the first fetch back in flash code
-   would run the flash far too fast at 378 MHz. Erase, program and restore the
-   runtime QMI timing from RAM, before any flash code runs again. */
+/* Keep the selected XIP timing across both SDK flash calls. */
 static void __no_inline_not_in_flash_func(flash_write_sector_keep_qmi)(uint32_t offs, const uint8_t *data) {
-    const uint32_t timing = qmi_hw->m[0].timing;
-    const uint32_t rfmt   = qmi_hw->m[0].rfmt;
-    const uint32_t rcmd   = qmi_hw->m[0].rcmd;
+    const auto state = flash_xip_get();
     flash_range_erase(offs, FLASH_SECTOR_SIZE);
+    flash_xip_restore(state);
     flash_range_program(offs, data, FLASH_SECTOR_SIZE);
-    qmi_hw->m[0].timing = timing;
-    qmi_hw->m[0].rfmt   = rfmt;
-    qmi_hw->m[0].rcmd   = rcmd;
-    __asm volatile ("dsb; isb" ::: "memory");
+    flash_xip_restore(state);
 }
-#endif
 
 bool filebrowser_loadfile(const char pathname[256], bool show_ui = true) {
     UINT bytes_read = 0;
@@ -536,6 +578,7 @@ bool filebrowser_loadfile(const char pathname[256], bool show_ui = true) {
 
     if (use_psram) {
         if (FR_OK == f_open(&file, pathname, FA_READ)) {
+            if (rom == WONDERSWAN_QSPI_PSRAM_BASE) rom_image_damaged = true;
             uint8_t *dst = (uint8_t *)WONDERSWAN_QSPI_PSRAM_BASE;
             uint32_t total_read = 0;
             FRESULT read_result = FR_OK;
@@ -605,13 +648,9 @@ bool filebrowser_loadfile(const char pathname[256], bool show_ui = true) {
                 const uint8_t *flash_data =
                     (const uint8_t *)(XIP_BASE + flash_target_offset);
                 if (memcmp(flash_data, buffer, sizeof(buffer)) != 0) {
+                    if (rom == XIP_BASE + FLASH_TARGET_OFFSET) rom_image_damaged = true;
                     const uint32_t ints = save_and_disable_interrupts();
-#if PICO_RP2350 && ZERO
                     flash_write_sector_keep_qmi(flash_target_offset, buffer);
-#else
-                    flash_range_erase(flash_target_offset, FLASH_SECTOR_SIZE);
-                    flash_range_program(flash_target_offset, buffer, FLASH_SECTOR_SIZE);
-#endif
                     restore_interrupts(ints);
 
                     if (memcmp(flash_data, buffer, sizeof(buffer)) != 0) {
@@ -653,6 +692,7 @@ bool filebrowser_loadfile(const char pathname[256], bool show_ui = true) {
 
     /* Commit cartridge identity only after the selected backing store contains
        the complete ROM. A failed attempt leaves the next browser selection clean. */
+    rom_image_damaged = false;
     rom_size = load_size;
     strcpy(filename, fs_info.fname);
 
@@ -738,7 +778,8 @@ static void filebrowser_show_help(void) {
         "F7 - Shuffle and save",
         "F8 - Save colors for this game",
         "F9 - All Defaults",
-        "F10 - File manager",
+        "F10 - Game / Browser / Settings",
+        "Ctrl+Home - Reset clocks",
         "F11 - Backplane on/off",
         "F12 - Custom palette editor; Tab - layer",
         "Ctrl+F1..F8 - save state 1..8",
@@ -805,33 +846,9 @@ void filebrowser(const char pathname[256], const char executables[11], const cha
         snprintf(tmp, TEXTMODE_COLS, "SD:\\%s", fs_path);
         draw_window(tmp, 0, 0, TEXTMODE_COLS, TEXTMODE_ROWS - 1);
         memset(tmp, ' ', TEXTMODE_COLS);
-
-
+        tmp[TEXTMODE_COLS] = '\0';
         draw_text(tmp, 0, 29, 0, 0);
-        auto off = 0;
-        draw_text("START", off, 29, 7, 0);
-        off += 5;
-        draw_text(" Run at cursor ", off, 29, 0, 3);
-        off += 16;
-        draw_text("SELECT", off, 29, 7, 0);
-        off += 6;
-        draw_text(" Run previous  ", off, 29, 0, 3);
-#ifndef TFT
-        off += 16;
-        draw_text("ARROWS", off, 29, 7, 0);
-        off += 6;
-        draw_text(" Navigation    ", off, 29, 0, 3);
-        off += 16;
-        draw_text("A", off, 29, 7, 0);
-        off += 1;
-        draw_text(" USB DRV ", off, 29, 0, 3);
-        if (filebrowser_can_return_to_game) {
-            off += 9;
-            draw_text("F10", off, 29, 7, 0);
-            off += 3;
-            draw_text(" Return ", off, 29, 0, 3);
-        }
-#endif
+        draw_text("Enter Run  Select/F10 Settings  B Demo  F1 Help", 0, 29, 7, 0);
 
         if (FR_OK != f_opendir(&fs_dir, fs_path)) {
             draw_text("Failed to open directory", 1, 1, 4, 0);
@@ -896,10 +913,16 @@ void filebrowser(const char pathname[256], const char executables[11], const cha
                 break;
             }
 
-            if (filebrowser_return_requested && filebrowser_can_return_to_game) {
+            if (filebrowser_return_requested) {
                 filebrowser_return_requested = false;
-                filebrowser_resumed_game = true;
-                return;
+                if (filebrowser_can_return_to_game && !rom_image_damaged) {
+                    filebrowser_resumed_game = true;
+                    return;
+                }
+                menu(false);
+                if (demo_requested) return;
+                debounce = false;
+                break;
             }
 
             constexpr int half_page = per_page / 2;
@@ -1003,9 +1026,12 @@ void filebrowser(const char pathname[256], const char executables[11], const cha
                 }
 
                 if (file_at_cursor.is_executable) {
-                    sprintf(tmp, "%s\\%s", fs_path, file_at_cursor.filename);
-
-                    if (filebrowser_loadfile(tmp)) {
+                    char fullpath[256];
+                    if (snprintf(fullpath, sizeof fullpath, "%s\\%s", fs_path, file_at_cursor.filename) >= (int)sizeof fullpath) {
+                        debounce = false;
+                        continue;
+                    }
+                    if (filebrowser_loadfile(fullpath)) {
                         return;
                     }
 
@@ -1067,6 +1093,7 @@ enum menu_type_e {
     ROM_SELECT,
     SHOW_PALETTES,
     GAME_PALETTE,
+    CLOCKS,
     RETURN,
 };
 
@@ -1082,50 +1109,79 @@ typedef struct __attribute__((__packed__)) {
 } MenuItem;
 
 int save_slot = 0;
-uint16_t frequencies[] = { 378, 396, 404, 408, 412, 416, 420, 424, 432, 444, 460, 504, 524, 528 };
-uint8_t voltage_index = 0; // Auto, 1.50V, 1.60V, 1.65V, 1.70V
 static volatile bool runtime_drivers_ready = false;
-#if PICO_RP2040
-uint8_t frequency_index = 0;
-#elif ZERO
-uint8_t frequency_index = 11; // 504 MHz: HDMI PIO divider is exactly 2 (z0p2)
+#if PICO_RP2350 && ZERO
+static constexpr uint16_t default_cpu_mhz = 504;
 #else
-uint8_t frequency_index = 0;
+static constexpr uint16_t default_cpu_mhz = 378;
 #endif
-
-static enum vreg_voltage selected_voltage(uint16_t mhz) {
-    switch (voltage_index) {
-        case 1: return VREG_VOLTAGE_1_50;
-        case 2: return VREG_VOLTAGE_1_60;
-        case 3: return VREG_VOLTAGE_1_65;
-        case 4: return VREG_VOLTAGE_1_70;
-        default:
-            if (mhz > 504) return VREG_VOLTAGE_1_65;
-            if (mhz >= 378) return VREG_VOLTAGE_1_60;
-#if ZERO
-            return VREG_VOLTAGE_1_60;
+#if PICO_RP2350
+static constexpr uint16_t CLOCKS_FLASH_DEFAULT = 133;
 #else
-            return VREG_VOLTAGE_1_50;
+static constexpr uint16_t CLOCKS_FLASH_DEFAULT = 4;
 #endif
-    }
-}
+static constexpr int16_t CLOCKS_VOLTAGE_AUTO = -1;
+static uint32_t flash_setting = CLOCKS_FLASH_DEFAULT;
+static uint32_t psram_setting = 133;
 
 #if PICO_RP2350
-static void __no_inline_not_in_flash_func(set_flash_timing_for_clock)(uint32_t sys_hz) {
-#if ZERO
-    const uint32_t max_flash_hz = 133 * 1000000u; // TODO: runtime configuration for FLASH/PSRAM limits
+static enum vreg_voltage selected_voltage(uint16_t mhz, int voltage) {
+    if (voltage != CLOCKS_VOLTAGE_AUTO) return (enum vreg_voltage)voltage;
+    if (mhz > 504) return VREG_VOLTAGE_1_65;
+    #if ZERO
+    return VREG_VOLTAGE_1_60;
 #else
-    const uint32_t max_flash_hz = 133000000u;
+    return mhz >= 378 ? VREG_VOLTAGE_1_60 : VREG_VOLTAGE_1_50;
 #endif
+}
+#endif
+
+static void __no_inline_not_in_flash_func(set_flash_timing_for_clock)(uint32_t sys_hz) {
+#if PICO_RP2350
+    const uint32_t max_flash_hz = flash_setting * 1000000u;
     uint32_t divisor = (sys_hz + max_flash_hz - (max_flash_hz >> 4) - 1) / max_flash_hz;
-    if (divisor == 1 && sys_hz >= 166000000u) divisor = 2;
+    if (divisor < 2) divisor = 2;
     uint32_t rxdelay = divisor;
     if (sys_hz / divisor > 100000000u && sys_hz >= 166000000u) ++rxdelay;
+    if (rxdelay > 7) rxdelay = 7;
     qmi_hw->m[0].timing = 0x60007000u |
         (rxdelay << QMI_M0_TIMING_RXDELAY_LSB) |
         (divisor << QMI_M0_TIMING_CLKDIV_LSB);
-}
+    __asm volatile("dsb; isb" ::: "memory");
+#else
+    (void)sys_hz;
+    ssi_hw->ssienr = 0;
+    ssi_hw->baudr = flash_setting;
+    ssi_hw->ssienr = 1;
 #endif
+}
+
+static uint32_t clocks_flash_hz() {
+#if PICO_RP2350
+    const uint32_t div = (qmi_hw->m[0].timing & QMI_M0_TIMING_CLKDIV_BITS) >> QMI_M0_TIMING_CLKDIV_LSB;
+#else
+    const uint32_t div = ssi_hw->baudr;
+#endif
+    return clock_get_hz(clk_sys) / (div ? div : 1u);
+}
+
+static uint32_t clocks_voltage_mv() {
+#if PICO_RP2350
+    switch (vreg_get_voltage()) {
+        case VREG_VOLTAGE_1_30: return 1300;
+        case VREG_VOLTAGE_1_35: return 1350;
+        case VREG_VOLTAGE_1_40: return 1400;
+        case VREG_VOLTAGE_1_50: return 1500;
+        case VREG_VOLTAGE_1_60: return 1600;
+        case VREG_VOLTAGE_1_65: return 1650;
+        case VREG_VOLTAGE_1_70: return 1700;
+        case VREG_VOLTAGE_1_80: return 1800;
+        default: return 0;
+    }
+#else
+    return 1300;
+#endif
+}
 
 static bool __no_inline_not_in_flash_func(set_target_sys_clock)(uint32_t target_khz) {
     if (set_sys_clock_khz(target_khz, false)) return true;
@@ -1147,6 +1203,8 @@ static bool __no_inline_not_in_flash_func(set_target_sys_clock)(uint32_t target_
 static void reclock_drivers(void) {
 #ifndef HWAY
     i2s_reclock(&i2s_config);
+#else
+    hway_reclock();
 #endif
     graphics_reclock();
     ps2kbd.reclock();
@@ -1155,40 +1213,68 @@ static void reclock_drivers(void) {
     sdcard_reclock();
 }
 
-static bool temporary_flash_reclock(uint32_t target_khz) {
-    const uint32_t current_khz = clock_get_hz(clk_sys) / 1000u;
-    if (current_khz == target_khz) return true;
-
-    const uint32_t irq_state = save_and_disable_interrupts();
-    if (runtime_drivers_ready) multicore_lockout_start_blocking();
-#if PICO_RP2350
-    /* As in overclock(): the QSPI flash clock is clk_sys / divisor, so the
-       divisor must be raised BEFORE clk_sys goes up and lowered only AFTER it
-       went down. The flash writes in between leave the divisor set for
-       252 MHz (/2); going back to 378 MHz without this ran the flash at
-       189 MHz and the board hung (z0p2). */
+/* Both buses must tolerate the greater of the old and new CPU clocks
+   before the PLL is changed. Final timing follows the actual clk_sys. */
+static bool __no_inline_not_in_flash_func(switch_clock_locked)(uint32_t target_khz) {
+    const uint32_t old_hz = clock_get_hz(clk_sys);
     const uint32_t target_hz = target_khz * 1000u;
-    const bool raising = target_khz > current_khz;
-    if (raising) {
-        set_flash_timing_for_clock(target_hz);
-        wonderswan_qspi_psram_reclock(target_hz);
-    }
-#endif
-    const bool res = set_target_sys_clock(target_khz);
-#if PICO_RP2350
-    if (!raising && res) {
-        set_flash_timing_for_clock(target_hz);
-        wonderswan_qspi_psram_reclock(target_hz);
-    }
-#endif
-
-    if (runtime_drivers_ready) multicore_lockout_end_blocking();
-    restore_interrupts(irq_state);
-    return res;
+    const uint32_t hi = old_hz > target_hz ? old_hz : target_hz;
+    set_flash_timing_for_clock(hi);
+    wonderswan_qspi_psram_reclock(hi);
+    const bool ok = old_hz == target_hz || set_target_sys_clock(target_khz);
+    const uint32_t actual_hz = clock_get_hz(clk_sys);
+    set_flash_timing_for_clock(actual_hz);
+    wonderswan_qspi_psram_reclock(actual_hz);
+    return ok;
 }
 
-bool overclock() {
-    const uint32_t target_khz = (uint32_t)frequencies[frequency_index] * 1000u;
+static bool temporary_flash_reclock(uint32_t target_khz) {
+    if (clock_get_hz(clk_sys) / 1000u == target_khz) return true;
+    if (runtime_drivers_ready) multicore_lockout_start_blocking();
+    const uint32_t irq_state = save_and_disable_interrupts();
+    const bool ok = switch_clock_locked(target_khz);
+    if (runtime_drivers_ready) reclock_drivers();
+    restore_interrupts(irq_state);
+    if (runtime_drivers_ready) multicore_lockout_end_blocking();
+    return ok;
+}
+
+static bool clocks_set(uint32_t cpu_mhz, uint32_t flash, int voltage, uint32_t psram) {
+    uint vco, pd1, pd2;
+    if (!check_sys_clock_khz(cpu_mhz * 1000u, &vco, &pd1, &pd2)) return false;
+#if PICO_RP2350
+    const enum vreg_voltage v = selected_voltage(cpu_mhz, voltage);
+    const bool raise_voltage = v > vreg_get_voltage();
+    vreg_disable_voltage_limit();
+    if (raise_voltage) { vreg_set_voltage(v); sleep_ms(50); }
+#else
+    (void)voltage;
+#endif
+    const uint32_t old_flash = flash_setting, old_psram = psram_setting;
+    if (runtime_drivers_ready) multicore_lockout_start_blocking();
+    const uint32_t irq_state = save_and_disable_interrupts();
+    flash_setting = flash;
+    psram_setting = psram;
+    wonderswan_qspi_psram_set_max_mhz(psram);
+    const bool ok = switch_clock_locked(cpu_mhz * 1000u);
+    if (!ok) {
+        flash_setting = old_flash;
+        psram_setting = old_psram;
+        wonderswan_qspi_psram_set_max_mhz(old_psram);
+        set_flash_timing_for_clock(clock_get_hz(clk_sys));
+        wonderswan_qspi_psram_reclock(clock_get_hz(clk_sys));
+    }
+    if (runtime_drivers_ready) reclock_drivers();
+    restore_interrupts(irq_state);
+    if (runtime_drivers_ready) multicore_lockout_end_blocking();
+#if PICO_RP2350
+    if (ok && !raise_voltage) { sleep_ms(10); vreg_set_voltage(v); }
+#endif
+    return ok;
+}
+
+static bool boot_overclock() {
+    const uint32_t target_khz = (uint32_t)default_cpu_mhz * 1000u;
 #if PICO_RP2040
     hw_set_bits(&vreg_and_chip_reset_hw->vreg, VREG_AND_CHIP_RESET_VREG_VSEL_BITS);
     sleep_ms(10);
@@ -1230,51 +1316,7 @@ bool overclock() {
         return res;
     }
 
-    const uint32_t current_hz = clock_get_hz(clk_sys);
-    const uint32_t target_hz = target_khz * 1000u;
-    const bool raising = target_hz > current_hz;
-    const enum vreg_voltage target_voltage = selected_voltage(frequencies[frequency_index]);
-
-    if (target_hz == current_hz) {
-        vreg_disable_voltage_limit();
-        vreg_set_voltage(target_voltage);
-        return true;
-    }
-
-    if (raising) {
-        vreg_disable_voltage_limit();
-        vreg_set_voltage(target_voltage);
-        sleep_ms(50);
-    }
-
-    const uint32_t irq_state = save_and_disable_interrupts();
-    if (runtime_drivers_ready) multicore_lockout_start_blocking();
-
-    if (raising) {
-        set_flash_timing_for_clock(target_hz);
-        wonderswan_qspi_psram_reclock(target_hz);
-    }
-
-    const bool res = set_target_sys_clock(target_khz);
-
-    if (!raising && res) {
-        set_flash_timing_for_clock(target_hz);
-        wonderswan_qspi_psram_reclock(target_hz);
-    }
-
-    if (runtime_drivers_ready) {
-        reclock_drivers();
-        multicore_lockout_end_blocking();
-    }
-    restore_interrupts(irq_state);
-
-    if (!raising && res) {
-        sleep_ms(10);
-        vreg_disable_voltage_limit();
-        vreg_set_voltage(target_voltage);
-    }
-    graphics_set_mode(TEXTMODE_DEFAULT);
-    return res;
+    return false; // Boot only; runtime uses clocks_set().
 #endif
 }
 
@@ -2325,6 +2367,8 @@ static bool show_current_palettes(bool game_loaded) {
     }
 }
 
+#include "clock_menu.inc"
+
 const MenuItem menu_items[] = {
         { "Swap AB <> BA: %s", ARRAY, &swap_ab, nullptr, 1, { "NO ", "YES" }},
         { "Screen rotation: %s", ARRAY, &rotation_mode, nullptr, 3, { "Auto     ", "Landscape", "Portrait ", "Manual   " }},
@@ -2362,13 +2406,7 @@ const MenuItem menu_items[] = {
         { "TV system: %s", ARRAY, &ws_tv_system, &apply_tv_system, 1, { "PAL ", "NTSC" } },
      //   { "Colors: %s", ARRAY, &color_mode, &toggle_color, 1, { "NO ", "YES" } },
 #endif
-        {
-                "Overclocking: %s MHz", ARRAY, &frequency_index, &overclock, count_of(frequencies) - 1,
-                { "378", "396", "404", "408", "412", "416", "420", "424", "432", "444", "460", "504", "524", "528" }
-        },
-#if PICO_RP2350
-        { "Voltage: %s", ARRAY, &voltage_index, &overclock, 4, { "Auto ", "1.50V", "1.60V", "1.65V", "1.70V" } },
-#endif
+        { "Clocks", CLOCKS },
         { "Demo game time: %s", ARRAY, &demo_duration, nullptr, 7, { "15 sec", "30 sec", "45 sec", "1 min ", "2 min ", "3 min ", "5 min ", "10 min" } },
         { "Press START / Enter to apply", NONE },
         { "Start Demo", START_DEMO },
@@ -2397,6 +2435,7 @@ static bool reset_config_and_offer_reboot(void) {
     const FRESULT fr = f_unlink(cfgp);
     if (fr != FR_OK && fr != FR_NO_FILE)
         return false;
+    clocks_delete_config();
 
     /* Wait for the key that activated Default to be released before asking. */
     while (gamepad1_bits.start)
@@ -2491,6 +2530,11 @@ static bool service_hotkeys(bool game_loaded) {
 }
 
 static void menu(bool game_loaded) {
+    struct settings_guard_t {
+        settings_guard_t() { settings_active = true; settings_exit_requested = false; }
+        ~settings_guard_t() { settings_active = false; settings_exit_requested = false; }
+    } settings_guard;
+    while (gamepad1_bits.start || gamepad1_bits.select) sleep_ms(10);
 #ifdef HWAY
     ws_audio_hway_silence();
 #endif
@@ -2517,10 +2561,8 @@ static void menu(bool game_loaded) {
                was displayed before the menu (notably the ROM browser). */
             graphics_set_mode(TEXTMODE_DEFAULT);
         }
-        /* F10 leaves the modal menu so main() can open the browser while the
-           current emulation core remains alive. */
-        if (reboot || (game_loaded && filebrowser_direct_requested))
-            return;
+        if (reboot) return;
+        if (settings_exit_requested) break;
         for (int i = 0; i < MENU_ITEMS_NUMBER; i++) {
             uint8_t y = i + (TEXTMODE_ROWS - MENU_ITEMS_NUMBER >> 1);
             uint8_t x = TEXTMODE_COLS / 2 - 10;
@@ -2553,6 +2595,20 @@ static void menu(bool game_loaded) {
                             else if (changed && (item->value == &palette_index[0] || item->value == &palette_index[1] || item->value == &palette_index[2] || item->value == &palette_index[3] || item->value == &palette_index[4])) {
                                 if (game_loaded) apply_selected_palettes();
                             }
+                        }
+                        break;
+                    case CLOCKS:
+                        if (gamepad1_bits.start || gamepad1_bits.a || keyboard_bits.a) {
+                            clocks_menu();
+                            if (settings_exit_requested) { exit = true; break; }
+                            graphics_set_mode(TEXTMODE_DEFAULT);
+                            clrScr(0);
+                            snprintf(footer, TEXTMODE_COLS, ":: %s ::", PICO_PROGRAM_NAME);
+                            draw_text(footer, TEXTMODE_COLS / 2 - strlen(footer) / 2, 0, 11, 1);
+                            snprintf(footer, TEXTMODE_COLS, ":: %s build %s %s ::", PICO_PROGRAM_VERSION_STRING, __DATE__, __TIME__);
+                            draw_text(footer, TEXTMODE_COLS / 2 - strlen(footer) / 2, TEXTMODE_ROWS - 1, 11, 1);
+                            while (gamepad1_bits.start || gamepad1_bits.a || keyboard_bits.a ||
+                                   gamepad1_bits.b || keyboard_bits.b || gamepad1_bits.select) sleep_ms(10);
                         }
                         break;
                     case RETURN:
@@ -2620,6 +2676,11 @@ static void menu(bool game_loaded) {
                 case TEXT:
                     snprintf(result, TEXTMODE_COLS, item->text, item->value);
                     break;
+                case CLOCKS:
+                    snprintf(result, TEXTMODE_COLS, "Clocks: %lu MHz, flash %lu MHz  ",
+                             (unsigned long)(clock_get_hz(clk_sys) / 1000000u),
+                             (unsigned long)((clocks_flash_hz() + 500000u) / 1000000u));
+                    break;
                 case GAME_PALETTE:
                     snprintf(result, TEXTMODE_COLS, "%s", game_palette_linked ? "Unlink game color file" : "Save colors for this game");
                     break;
@@ -2648,6 +2709,8 @@ static void menu(bool game_loaded) {
             } while (!menu_item_selectable(current_item, game_loaded));
         }
 
+        if (gamepad1_bits.b || keyboard_bits.b || gamepad1_bits.select)
+            exit = true;
         sleep_ms(125);
     }
 
@@ -2762,11 +2825,12 @@ static uint32_t softtv_backplane_saturate(uint32_t rgb) {
 #endif
 
 int main() {
-    overclock();
+    const bool reset_clocks = clocks_reset_magic == CLOCKS_RESET_MAGIC;
+    clocks_reset_magic = 0;
+    boot_overclock();
+    clocks_now.cpu = (uint16_t)(clock_get_hz(clk_sys) / 1000000u);
 
-    /* Persistent config contains only emulator/UI settings. Clock and voltage
-       are deliberately runtime-only, so loading a config can never alter the
-       bootstrap clock before core1 starts. */
+    /* Clock overrides are loaded only after all runtime drivers exist. */
     bool mount_passed = f_mount(&fs, "", 1) == FR_OK;
     if (mount_passed) {
         f_mkdir("/tmp");
@@ -2788,20 +2852,17 @@ int main() {
         sleep_ms(1);
         tight_loop_contents();
     }
-    if (gamepad1_bits.select) {
+    if (gamepad1_bits.select && !reset_clocks) {
         if (mount_passed) {
             char cfgp[128];
             config_path(cfgp, sizeof(cfgp));
-            f_unlink(cfgp);
+            f_unlink(cfgp); // Preserve the existing SELECT reset of UI settings.
+            clocks_delete_config();
         }
-        *(uint32_t *)0x400d000c = 0x60007204;
-        set_sys_clock_khz(150000, false);
-        sleep_ms(100);
-        vreg_set_voltage(VREG_VOLTAGE_1_10);
-        watchdog_reboot(0, 0, 0);
-        while (true)
-            tight_loop_contents();
+        while (gamepad1_bits.select) sleep_ms(10);
+        request_clock_reset();
     }
+    if (reset_clocks && mount_passed) clocks_delete_config();
 
 #ifdef PICO_DEFAULT_LED_PIN
     gpio_init(PICO_DEFAULT_LED_PIN);
@@ -2817,6 +2878,11 @@ int main() {
     if (!(wonderswan_is_rp2350a() && wonderswan_qspi_psram_available()))
 #endif
         init_psram();
+    if (!reset_clocks && mount_passed) {
+        clock_settings_t saved;
+        if (clocks_load_config(saved) && !(saved == clocks_now))
+            clocks_apply(saved);
+    }
 #ifdef PICO_DEFAULT_LED_PIN
     for (int i = 0; i < 6; i++) {
         sleep_ms(33);
@@ -2947,7 +3013,11 @@ int main() {
                 strncpy(f10_dir, filebrowser_last_dir[0] ? filebrowser_last_dir : HOME_DIR,
                         sizeof(f10_dir) - 1);
                 f10_dir[sizeof(f10_dir) - 1] = '\0';
-                demo_stop();
+                const bool resume_demo = demo_active;
+                const uint64_t browser_entered_at = time_us_64();
+                demo_active = false;
+                graphics_set_demo_overlay(false, nullptr);
+                graphics_set_demo_countdown(false, 0);
                 save_config();
 #ifdef HWAY
                 ws_audio_hway_silence();
@@ -2961,21 +3031,25 @@ int main() {
 
                 if (filebrowser_resumed_game) {
                     filebrowser_resumed_game = false;
-                    /* F10 -> browser -> F10: resume the same live core. */
+                    /* Browser F10 -> settings; settings F10 -> the live core. */
+                    menu(true);
+                    if (reboot) continue;
+                    if (resume_demo) {
+                        demo_active = true;
+                        demo_game_started_at += time_us_64() - browser_entered_at;
+                    }
                     graphics_set_mode(GRAPHICSMODE_DEFAULT);
                     apply_current_palette_to_video();
                     fps_started = time_us_64();
                     fps_frames = 0;
                     graphics_set_fps_overlay(show_fps, 0);
-#if defined(VGA) || defined(HDMI)
                     next_ws_frame = time_us_64() + 13250;
-#endif
                     continue;
                 }
 
-                /* A ROM was explicitly selected in the browser. Its image is
-                   already loaded; end the old core and start that cartridge. */
-                rom_selected_from_live_browser = true;
+                /* A ROM or Demo was selected. Never restart a damaged image. */
+                if (!demo_requested) demo_stop();
+                rom_selected_from_live_browser = !rom_image_damaged && !demo_requested;
                 reboot = true;
                 continue;
             }

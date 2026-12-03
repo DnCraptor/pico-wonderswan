@@ -18,6 +18,7 @@
 #endif
 
 static bool psram_available = false;
+static uint32_t psram_max_mhz = 133;
 static size_t psram_size;
 static size_t psram_size;
 static size_t psram_aux_offset;
@@ -92,15 +93,17 @@ static size_t psram_detect_size(void) {
 
 static void __no_inline_not_in_flash_func(psram_set_timing)(uint32_t sys_hz) {
     const int clock_hz = (int)sys_hz;
-    const int max_psram_freq = 133 * 1000000;
+    const int max_psram_freq = (int)psram_max_mhz * 1000000;
     int divisor = (clock_hz + max_psram_freq - 1) / max_psram_freq;
     if (divisor == 1 && clock_hz > 100000000) divisor = 2;
     int rxdelay = divisor;
     if (clock_hz / divisor > 100000000) rxdelay += 1;
+    if (rxdelay > 7) rxdelay = 7;
     const int64_t clock_period_fs = 1000000000000000ll / clock_hz;
     const int max_select = (125 * 1000000) / clock_period_fs;
-    const int min_deselect =
+    int min_deselect =
         (18 * 1000000 + (clock_period_fs - 1)) / clock_period_fs - (divisor + 1) / 2;
+    if (min_deselect < 0) min_deselect = 0;
     qmi_hw->m[1].timing =
         1u << QMI_M1_TIMING_COOLDOWN_LSB |
         QMI_M1_TIMING_PAGEBREAK_VALUE_1024 << QMI_M1_TIMING_PAGEBREAK_LSB |
@@ -173,6 +176,13 @@ void __no_inline_not_in_flash_func(wonderswan_qspi_psram_reclock)(uint32_t sys_h
     if (psram_available) psram_set_timing(sys_hz);
 }
 
+void wonderswan_qspi_psram_set_max_mhz(uint32_t mhz) { psram_max_mhz = mhz; }
+uint32_t wonderswan_qspi_psram_clock_hz(void) {
+    if (!psram_available) return 0;
+    const uint32_t div = (qmi_hw->m[1].timing & QMI_M1_TIMING_CLKDIV_BITS) >> QMI_M1_TIMING_CLKDIV_LSB;
+    return clock_get_hz(clk_sys) / (div ? div : 1u);
+}
+
 bool wonderswan_qspi_psram_available(void) { return psram_available; }
 size_t wonderswan_qspi_psram_size(void) { return psram_size; }
 size_t wonderswan_qspi_rom_capacity(void) {
@@ -191,6 +201,8 @@ bool wonderswan_qspi_set_aux_region(size_t offset, size_t size) {
 #else
 bool wonderswan_qspi_psram_init(void) { return false; }
 void wonderswan_qspi_psram_reclock(uint32_t sys_hz) { (void)sys_hz; }
+void wonderswan_qspi_psram_set_max_mhz(uint32_t mhz) { (void)mhz; }
+uint32_t wonderswan_qspi_psram_clock_hz(void) { return 0; }
 bool wonderswan_qspi_psram_available(void) { return false; }
 size_t wonderswan_qspi_psram_size(void) { return 0; }
 size_t wonderswan_qspi_rom_capacity(void) { return 0; }

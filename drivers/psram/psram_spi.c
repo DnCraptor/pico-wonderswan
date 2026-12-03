@@ -238,9 +238,7 @@ bool psram_configure_cart_storage(uint32_t sram_size, uint32_t eeprom_size,
 }
 
 void psram_reclock() {
-#if PICO_RP2350
-    if (wonderswan_qspi_psram_available()) return;
-#endif
+    /* RP2350B can use the legacy chip alongside QSPI. */
     if (legacy_psram_available && psram_init_sys_hz && psram_spi.sm >= 0) {
         pio_sm_set_clkdiv(psram_spi.pio, psram_spi.sm,
             2.0f * (float)clock_get_hz(clk_sys) / (float)psram_init_sys_hz);
