@@ -13,7 +13,7 @@ if (EXISTS ${picoVscode})
 endif()
 # ====================================================================================
 cmake_minimum_required(VERSION 3.13)
-set(BUILD_VERSION "1.0.7")
+set(BUILD_VERSION "1.0.9")
 set(PICO_BOARD_HEADER_DIRS ${CMAKE_CURRENT_LIST_DIR}/boards)
 
 # Select platform and board before pico_sdk_import.cmake, as in Watara/Gamate.
@@ -36,13 +36,13 @@ include(pico_sdk_import.cmake)
 project(wonderswan C CXX ASM)
 SET(BUILD_NAME "${PROJECT_NAME}")
 
-option(I2S "Enable I2S sound" OFF)
+option(I2S "Enable I2S sound" ON)
 option(I2S_CS4334 "Enable I2S CS4334 sound" OFF)
 option(HWAY "Enable hardware AY-3-8910 / PCM DAC output" OFF)
 option(VGA "Enable VGA" OFF)
 option(TFT "Enable TFT display" OFF)
 option(ILI9341 "Enable TFT ILI9341 display" OFF)
-option(HDMI "Enable HDMI display" OFF)
+option(HDMI "Enable HDMI display" ON)
 option(TV "Enable TV composite output" OFF)
 option(SOFTTV "Enable TV soft composite output" ON)
 

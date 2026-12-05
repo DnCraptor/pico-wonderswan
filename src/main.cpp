@@ -1116,7 +1116,7 @@ static constexpr uint16_t default_cpu_mhz = 504;
 static constexpr uint16_t default_cpu_mhz = 378;
 #endif
 #if PICO_RP2350
-static constexpr uint16_t CLOCKS_FLASH_DEFAULT = 133;
+static constexpr uint16_t CLOCKS_FLASH_DEFAULT = 66;
 #else
 static constexpr uint16_t CLOCKS_FLASH_DEFAULT = 4;
 #endif
@@ -1141,8 +1141,11 @@ static void __no_inline_not_in_flash_func(set_flash_timing_for_clock)(uint32_t s
     const uint32_t max_flash_hz = flash_setting * 1000000u;
     uint32_t divisor = (sys_hz + max_flash_hz - (max_flash_hz >> 4) - 1) / max_flash_hz;
     if (divisor < 2) divisor = 2;
-    uint32_t rxdelay = divisor;
-    if (sys_hz / divisor > 100000000u && sys_hz >= 166000000u) ++rxdelay;
+    // Same sampling delay as pico-gameboy / pico-gamate (~4 ns).
+    if (divisor > 255) divisor = 255;
+    uint32_t rxdelay = (sys_hz + 62500000u) / 125000000u;
+    if (rxdelay < 1) rxdelay = 1;
+    if (rxdelay > divisor) rxdelay = divisor;
     if (rxdelay > 7) rxdelay = 7;
     qmi_hw->m[0].timing = 0x60007000u |
         (rxdelay << QMI_M0_TIMING_RXDELAY_LSB) |
@@ -1221,6 +1224,13 @@ static bool __no_inline_not_in_flash_func(switch_clock_locked)(uint32_t target_k
     const uint32_t hi = old_hz > target_hz ? old_hz : target_hz;
     set_flash_timing_for_clock(hi);
     wonderswan_qspi_psram_reclock(hi);
+#if PICO_RP2350
+    // QMI requires an actual memory transaction after raising CLKDIV,
+    // not just barriers, before increasing clk_sys (SDK qmi.h).
+    __asm volatile("dsb" ::: "memory");
+    (void)*(volatile const uint32_t *)XIP_NOCACHE_NOALLOC_BASE;
+    __asm volatile("dsb; isb" ::: "memory");
+#endif
     const bool ok = old_hz == target_hz || set_target_sys_clock(target_khz);
     const uint32_t actual_hz = clock_get_hz(clk_sys);
     set_flash_timing_for_clock(actual_hz);
@@ -1274,8 +1284,8 @@ static bool clocks_set(uint32_t cpu_mhz, uint32_t flash, int voltage, uint32_t p
 }
 
 static bool boot_overclock() {
-    const uint32_t target_khz = (uint32_t)default_cpu_mhz * 1000u;
 #if PICO_RP2040
+    const uint32_t target_khz = (uint32_t)default_cpu_mhz * 1000u;
     hw_set_bits(&vreg_and_chip_reset_hw->vreg, VREG_AND_CHIP_RESET_VREG_VSEL_BITS);
     sleep_ms(10);
     const bool res = set_sys_clock_khz(target_khz, true);
@@ -1283,40 +1293,12 @@ static bool boot_overclock() {
     graphics_set_mode(TEXTMODE_DEFAULT);
     return res;
 #else
-    /*
-     * Keep the proven boot clock sequence intact. At this point core 1 and the
-     * video/audio/PIO drivers do not exist yet, so runtime reclocking is both
-     * unnecessary and unsafe. In particular, these QMI timings are the values
-     * used by the working pre-runtime-reclock implementation.
-     */
-    if (!runtime_drivers_ready) {
-        volatile uint32_t *qmi_m0_timing = (uint32_t *)0x400d000c;
-        vreg_disable_voltage_limit();
-#if ZERO
-        vreg_set_voltage(VREG_VOLTAGE_1_60);
-#else
-        vreg_set_voltage(VREG_VOLTAGE_1_50);
-#endif
-        sleep_ms(33);
-        /* Above ~400 MHz the proven boot timings do not fit the flash
-           (/3 is 168 MHz at 504 MHz, and /4 with RXDELAY 2 samples too
-           early at 126 MHz). Boot at 378 MHz exactly as before, then take
-           the same RAM-resident 378 -> target step as the menu switch. */
-        const uint32_t boot_khz = target_khz < 400000u ? target_khz : 378000u;
-        *qmi_m0_timing = 0x60007204;
-        bool res = set_sys_clock_khz(boot_khz, false);
-        *qmi_m0_timing = 0x60007303;
-        if (res && boot_khz != target_khz) {
-            const uint32_t irq_state = save_and_disable_interrupts();
-            set_flash_timing_for_clock(target_khz * 1000u);
-            res = set_target_sys_clock(target_khz);
-            restore_interrupts(irq_state);
-        }
-        graphics_set_mode(TEXTMODE_DEFAULT);
-        return res;
-    }
-
-    return false; // Boot only; runtime uses clocks_set().
+    // Bootstrap with the same conservative FLASH timing as the live menu.
+    // Core 1 and the peripheral drivers are not started yet.
+    const bool res = clocks_set(default_cpu_mhz, CLOCKS_FLASH_DEFAULT,
+                                CLOCKS_VOLTAGE_AUTO, psram_setting);
+    graphics_set_mode(TEXTMODE_DEFAULT);
+    return res;
 #endif
 }
 

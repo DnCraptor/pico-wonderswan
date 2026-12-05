@@ -100,7 +100,9 @@ static void __no_inline_not_in_flash_func(psram_set_timing)(uint32_t sys_hz) {
     if (clock_hz / divisor > 100000000) rxdelay += 1;
     if (rxdelay > 7) rxdelay = 7;
     const int64_t clock_period_fs = 1000000000000000ll / clock_hz;
-    const int max_select = (125 * 1000000) / clock_period_fs;
+    int max_select = (125 * 1000000) / clock_period_fs;
+    const int max_select_field = QMI_M1_TIMING_MAX_SELECT_BITS >> QMI_M1_TIMING_MAX_SELECT_LSB;
+    if (max_select > max_select_field) max_select = max_select_field;
     int min_deselect =
         (18 * 1000000 + (clock_period_fs - 1)) / clock_period_fs - (divisor + 1) / 2;
     if (min_deselect < 0) min_deselect = 0;
