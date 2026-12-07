@@ -49,13 +49,17 @@ static bool nvram_cache_load(uint32_t offset) {
     const uint32_t base = offset & ~(NVRAM_CACHE_SIZE - 1u);
     if (nvram_cache_loaded && nvram_cache_base == base) return true;
     if (!nvram_cache_flush()) return false;
+    // Once the old cache has been flushed, a failed seek/read must not
+    // leave the new cache address marked as valid.
+    nvram_cache_loaded = false;
     nvram_cache_base = base;
     nvram_cache_valid = total - base;
     if (nvram_cache_valid > NVRAM_CACHE_SIZE) nvram_cache_valid = NVRAM_CACHE_SIZE;
     memset(nvram_cache, 0, sizeof(nvram_cache));
     if (f_lseek(&nvram_file, base) != FR_OK) return false;
     UINT read = 0;
-    if (f_read(&nvram_file, nvram_cache, nvram_cache_valid, &read) != FR_OK) return false;
+    if (f_read(&nvram_file, nvram_cache, nvram_cache_valid, &read) != FR_OK ||
+        read != nvram_cache_valid) return false;
     nvram_cache_loaded = true;
     nvram_cache_dirty = false;
     return true;

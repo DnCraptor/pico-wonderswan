@@ -54,15 +54,17 @@ static void clocks_delete_config() {
 }
 
 static bool clocks_load_config(clock_settings_t& result) {
-    char path[256];
+    // Configuration I/O runs on core0 and can reuse the global FIL.
+    // Keep the buffers out of the nested browser/settings/Clocks stack.
+    static char path[128];
+    static char data[128];
     clocks_config_path(path, sizeof path);
-    FIL file;
     if (f_open(&file, path, FA_READ) != FR_OK) return false;
-    char data[128] = {};
     UINT got = 0;
     const FRESULT fr = f_read(&file, data, sizeof data - 1, &got);
     const FRESULT close_fr = f_close(&file);
     if (fr != FR_OK || close_fr != FR_OK || !got || got == sizeof data - 1) return false;
+    data[got] = '\0';
     unsigned cpu, flash, psram;
     int voltage;
     if (sscanf(data, "cpu_freq=%u\n" CONFIG_FLASH_KEY "=%u\npsram_freq=%u\nvoltage=%d",
@@ -76,16 +78,15 @@ static bool clocks_load_config(clock_settings_t& result) {
 }
 
 static bool clocks_save_config() {
-    if (fs.fs_type == 0 && f_mount(&fs, "", 1) != FR_OK) return false;
+    if (ensure_sd_mounted() != FR_OK) return false;
     config_mkdirs();
-    char path[256], data[128];
+    static char path[128], data[128];
     clocks_config_path(path, sizeof path);
     const int len = snprintf(data, sizeof data,
         "cpu_freq=%u\r\n" CONFIG_FLASH_KEY "=%u\r\npsram_freq=%u\r\nvoltage=%d\r\n",
         (unsigned)clocks_now.cpu, (unsigned)clocks_now.flash, (unsigned)clocks_now.psram,
         (int)clocks_now.voltage);
     if (len <= 0 || len >= (int)sizeof data) return false;
-    FIL file;
     if (f_open(&file, path, FA_CREATE_ALWAYS | FA_WRITE) != FR_OK) return false;
     UINT written = 0;
     const FRESULT fr = f_write(&file, data, (UINT)len, &written);

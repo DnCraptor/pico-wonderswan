@@ -88,6 +88,10 @@ static void __no_inline_not_in_flash_func(request_clock_reset)() {
 #define detect_flash_size_bytes() (16u << 20)
 #else
 static uint32_t detect_flash_size_bytes() {
+    // A successful JEDEC probe is valid for this boot. Do not exit XIP
+    // again at every Demo cartridge change.
+    static uint32_t detected_size = 0;
+    if (detected_size) return detected_size;
     uint8_t tx[4] = { 0x9f, 0, 0, 0 };
     uint8_t rx[4] = { 0, 0, 0, 0 };
 
@@ -113,7 +117,7 @@ static uint32_t detect_flash_size_bytes() {
         capacity_bits < 20 || capacity_bits >= 32) {
         return 4u * 1024u * 1024u; // conserrvative default
     }
-    return 1u << capacity_bits;
+    return detected_size = 1u << capacity_bits;
 }
 #endif
 
@@ -125,6 +129,12 @@ char __uninitialized_ram(filename[256]);
 static uint32_t __uninitialized_ram(rom_size);
 
 static FATFS fs;
+
+// Re-registering a mounted FATFS invalidates every open FIL, including
+// the SD-backed cartridge RAM/EEPROM used without PSRAM.
+static FRESULT ensure_sd_mounted() {
+    return fs.fs_type ? FR_OK : f_mount(&fs, "", 1);
+}
 bool reboot = false;
 semaphore vga_start_semaphore;
 
@@ -526,7 +536,6 @@ bool isExecutable(const char pathname[255], const char *extensions) {
 #if PICO_RP2350
 static void set_flash_timing_for_clock(uint32_t sys_hz);
 #endif
-static bool temporary_flash_reclock(uint32_t target_khz);
 static void menu(bool game_loaded);
 
 /* Keep the selected XIP timing across both SDK flash calls. */
@@ -614,30 +623,14 @@ bool filebrowser_loadfile(const char pathname[256], bool show_ui = true) {
             }
             return false;
         }
-#if PICO_RP2350 && ZERO
-/* z0p2: write at the running clock through flash_write_sector_keep_qmi()
-   (from RAM), as pico-watara and pico-lynx do on this board. */
-#define DOWNCLOCK_ALLOWED 0
-#else
-#define DOWNCLOCK_ALLOWED 1
-#endif
-#if DOWNCLOCK_ALLOWED
-        const uint32_t original_sys_khz = clock_get_hz(clk_sys) / 1000u;
-        const bool need_clock_restore = original_sys_khz > 252000u;
-        if (need_clock_restore && !temporary_flash_reclock(252000u)) {
-            if (show_ui) {
-                draw_text("ERROR: Cannot lower clock for flash!", window_x + 1, window_y + 2, 13, 1);
-                sleep_ms(demo_active ? 1500 : 5000);
-            }
-            return false;
-        }
-#endif
+        // Match Gamate/Watara: keep clk_sys and the peripheral clocks
+        // unchanged. The SRAM writer restores XIP after each SDK operation.
         auto flash_target_offset = FLASH_TARGET_OFFSET;
         uint32_t total_read = 0;
         FRESULT read_result = FR_OK;
 
-        multicore_lockout_start_blocking();
         if (FR_OK == f_open(&file, pathname, FA_READ)) {
+            multicore_lockout_start_blocking();
             static uint8_t buffer[FLASH_SECTOR_SIZE] __aligned(4);
             do {
                 memset(buffer, 0xff, sizeof(buffer));
@@ -665,15 +658,12 @@ bool filebrowser_loadfile(const char pathname[256], bool show_ui = true) {
                 #endif
                 flash_target_offset += FLASH_SECTOR_SIZE;
             } while (bytes_read != 0);
-            f_close(&file);
+            multicore_lockout_end_blocking();
+            const FRESULT close_result = f_close(&file);
+            if (read_result == FR_OK) read_result = close_result;
         } else {
             read_result = FR_NO_FILE;
         }
-        multicore_lockout_end_blocking();
-#if DOWNCLOCK_ALLOWED
-        if (need_clock_restore && !temporary_flash_reclock(original_sys_khz))
-            read_result = FR_DISK_ERR;
-#endif
         #ifdef PICO_DEFAULT_LED_PIN
         gpio_put(PICO_DEFAULT_LED_PIN, true);
         #endif
@@ -711,7 +701,7 @@ bool filebrowser_loadfile(const char pathname[256], bool show_ui = true) {
 
 
 static bool demo_load_next_rom(const char *after_name, bool inclusive) {
-    if (FR_OK != f_mount(&fs, "SD", 1))
+    if (FR_OK != ensure_sd_mounted())
         return false;
 
     static char after[256];
@@ -834,7 +824,7 @@ void filebrowser(const char pathname[256], const char executables[11], const cha
     constexpr int per_page = TEXTMODE_ROWS - 3;
 
 
-    if (FR_OK != f_mount(&fs, "SD", 1)) {
+    if (FR_OK != ensure_sd_mounted()) {
         draw_text("SD Card not inserted or SD Card error!", 0, 0, 12, 0);
         while (true);
     }
@@ -1009,7 +999,7 @@ void filebrowser(const char pathname[256], const char executables[11], const cha
             }
 
             if (debounce && (gamepad1_bits.start)) {
-                auto file_at_cursor = fileItems[offset + current_item];
+                const auto& file_at_cursor = fileItems[offset + current_item];
 
                 if (file_at_cursor.is_directory) {
                     if (strcmp(file_at_cursor.filename, "..") == 0) {
@@ -1048,7 +1038,7 @@ void filebrowser(const char pathname[256], const char executables[11], const cha
                 uint8_t bg_color = 1;
 
                 if (offset + i < max_files) {
-                    const auto item = fileItems[offset + i];
+                    const auto& item = fileItems[offset + i];
 
 
                     if (i == current_item) {
@@ -1238,16 +1228,6 @@ static bool __no_inline_not_in_flash_func(switch_clock_locked)(uint32_t target_k
     return ok;
 }
 
-static bool temporary_flash_reclock(uint32_t target_khz) {
-    if (clock_get_hz(clk_sys) / 1000u == target_khz) return true;
-    if (runtime_drivers_ready) multicore_lockout_start_blocking();
-    const uint32_t irq_state = save_and_disable_interrupts();
-    const bool ok = switch_clock_locked(target_khz);
-    if (runtime_drivers_ready) reclock_drivers();
-    restore_interrupts(irq_state);
-    if (runtime_drivers_ready) multicore_lockout_end_blocking();
-    return ok;
-}
 
 static bool clocks_set(uint32_t cpu_mhz, uint32_t flash, int voltage, uint32_t psram) {
     uint vco, pd1, pd2;
@@ -1373,7 +1353,7 @@ bool save() {
     nec_snapshot_get(&state->cpu); ws_io_snapshot_get(&state->io); ws_gpu_snapshot_get(&state->gpu); ws_audio_snapshot_get(&state->audio);
     ws_state_header_t h = { WS_STATE_MAGIC, WS_STATE_VERSION, (uint32_t)rom_size, memory_getRomCrc(), 0,
         sizeof(internalRam), ws_memory_get_sram_size(), ws_memory_get_eeprom_size(), sizeof(state->cpu), sizeof(state->io), sizeof(state->gpu), sizeof(state->audio), ws_cycles, ws_skip, ws_cyclesByLine };
-    if (f_mount(&fs, "", 1) != FR_OK) { free(state); return false; }
+    if (ensure_sd_mounted() != FR_OK) { free(state); return false; }
     config_mkdirs();
     if (f_open(&file, pathname, FA_CREATE_ALWAYS | FA_WRITE) != FR_OK) { free(state); return false; }
     bool ok = state_write(&file, &h, sizeof(h)) && state_write(&file, &state->cpu, sizeof(state->cpu)) && state_write(&file, &state->io, sizeof(state->io)) && state_write(&file, &state->gpu, sizeof(state->gpu)) && state_write(&file, &state->audio, sizeof(state->audio)) && state_write(&file, internalRam, sizeof(internalRam)) && state_write_cart(&file, 1u << 20, h.sram_size) && state_write_cart(&file, 0, h.eeprom_size);
@@ -1388,7 +1368,7 @@ bool load() {
     if (!rom_size || save_slot < 1 || save_slot > 8) return false;
     char pathname[255];
     if (!state_path(pathname, sizeof(pathname), save_slot)) return false;
-    if (f_mount(&fs, "", 1) != FR_OK) return false;
+    if (ensure_sd_mounted() != FR_OK) return false;
     if (f_open(&file, pathname, FA_READ) != FR_OK) return false;
     ws_state_header_t h; bool ok = state_read(&file, &h, sizeof(h));
     ok = ok && h.magic == WS_STATE_MAGIC && h.version == WS_STATE_VERSION && h.rom_size == rom_size && h.rom_crc == memory_getRomCrc() && h.internal_ram_size == sizeof(internalRam) && h.sram_size == ws_memory_get_sram_size() && h.eeprom_size == ws_memory_get_eeprom_size() && h.cpu_size == sizeof(nec_snapshot_t) && h.io_size == sizeof(ws_io_snapshot_t) && h.gpu_size == sizeof(ws_gpu_snapshot_t) && h.audio_size == sizeof(ws_audio_snapshot_t);
@@ -1827,7 +1807,7 @@ static bool load_config(void) {
     /* main() loads config before core1 initializes the video backend, so touch
        only plain state here (no palette/video functions). Missing file and
        unknown keys are non-fatal: whatever is absent keeps its default. */
-    if (f_mount(&fs, "", 1) != FR_OK) return false;
+    if (ensure_sd_mounted() != FR_OK) return false;
     char path[128];
     config_path(path, sizeof(path));
     if (f_open(&file, path, FA_READ) != FR_OK) return false;
@@ -1882,7 +1862,7 @@ static bool load_config(void) {
     return true;
 }
 static bool save_config(void) {
-    if (f_mount(&fs, "", 1) != FR_OK) return false;
+    if (ensure_sd_mounted() != FR_OK) return false;
     config_mkdirs();
     static char path[128];
     config_path(path, sizeof(path));
@@ -1933,10 +1913,9 @@ static bool game_palette_exists(void) {
 static bool game_palette_write(void) {
     static char path[256];
     if (!game_palette_ini_path(path, sizeof(path))) return false;
-    /* F8 fires mid-game, where the SD volume may be stale.  Force a mount first
-       (as save()/save_config() do) — otherwise the mount-less SD access can hang
-       waiting on the card, since the low-level driver has no timeout. */
-    if (f_mount(&fs, "", 1) != FR_OK) return false;
+    /* Keep the active volume mounted: the running cartridge may own
+       an open file-backed RAM/EEPROM object on the same volume. */
+    if (ensure_sd_mounted() != FR_OK) return false;
     config_mkdirs();
     if (!global_palette_valid) init_custom_palette_from_default();
     static char data[768];
@@ -2409,7 +2388,7 @@ static bool menu_item_selectable(uint index, bool game_loaded) {
 }
 
 static bool reset_config_and_offer_reboot(void) {
-    if (f_mount(&fs, "", 1) != FR_OK)
+    if (ensure_sd_mounted() != FR_OK)
         return false;
 
     char cfgp[128];
@@ -2813,7 +2792,7 @@ int main() {
     clocks_now.cpu = (uint16_t)(clock_get_hz(clk_sys) / 1000000u);
 
     /* Clock overrides are loaded only after all runtime drivers exist. */
-    bool mount_passed = f_mount(&fs, "", 1) == FR_OK;
+    bool mount_passed = ensure_sd_mounted() == FR_OK;
     if (mount_passed) {
         f_mkdir("/tmp");
         load_config();

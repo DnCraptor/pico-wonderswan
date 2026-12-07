@@ -197,7 +197,21 @@ static void __scratch_y("hdmi_driver") hdmi_irq_fill(uint8_t *dst, uint8_t value
         *out++ = value;
 }
 
+typedef uint32_t __attribute__((may_alias)) hdmi_copy_word_t;
+
 static void __scratch_y("hdmi_driver") hdmi_irq_copy(uint8_t *dst, const uint8_t *src, size_t count) {
+    // Backplane arrays and the normal 48/88-pixel margins are word aligned.
+    // Retain a byte path for other offsets; volatile stores prevent libc calls.
+    if ((((uintptr_t)dst | (uintptr_t)src) & 3u) == 0) {
+        volatile hdmi_copy_word_t *out = (volatile hdmi_copy_word_t *)dst;
+        const hdmi_copy_word_t *in = (const hdmi_copy_word_t *)src;
+        while (count >= 4) {
+            *out++ = *in++;
+            count -= 4;
+        }
+        dst = (uint8_t *)out;
+        src = (const uint8_t *)in;
+    }
     volatile uint8_t *out = dst;
     while (count--)
         *out++ = *src++;
@@ -241,50 +255,53 @@ static void __scratch_y("hdmi_driver") dma_handler_HDMI() {
 
     if (displayed_graphics_buffer && line < 480) {
         //область изображения
-        const volatile uint8_t* input_buffer = &displayed_graphics_buffer[(line / 2) * displayed_graphics_buffer_width];
         uint8_t* output_buffer = activ_buf + 72; //для выравнивания синхры;
         int y = line / 2;
         switch (graphics_mode) {
             case GRAPHICSMODE_DEFAULT: {
-                /* The WonderSwan backplane is already stored as palette indices.
-                 * Copying one 320-byte row is cheaper than doing RGB work in the
-                 * scanout path; the game image below simply overwrites its window. */
+                const uint8_t *bp_row = NULL;
                 if (ws_backplane_enabled) {
                     const uint8_t *bp_image = ws_backplane_portrait ? ws_backplane_hdmi_portrait : ws_backplane;
-                    hdmi_irq_copy(output_buffer, bp_image + y * SCREEN_WIDTH, SCREEN_WIDTH);
+                    bp_row = bp_image + y * SCREEN_WIDTH;
                 }
 
-                //заполняем пространство сверху и снизу графического буфера
-                if (y < displayed_graphics_buffer_shift_y || y >= (displayed_graphics_buffer_shift_y + displayed_graphics_buffer_height)) {
-                    if (!ws_backplane_enabled)
+                if (y < displayed_graphics_buffer_shift_y ||
+                    y >= displayed_graphics_buffer_shift_y + displayed_graphics_buffer_height) {
+                    if (bp_row)
+                        hdmi_irq_copy(output_buffer, bp_row, SCREEN_WIDTH);
+                    else
                         hdmi_irq_fill(output_buffer, 255, SCREEN_WIDTH);
                     break;
                 }
 
-                uint8_t* activ_buf_end = output_buffer + SCREEN_WIDTH;
-                //рисуем пространство слева от буфера
-                if (!ws_backplane_enabled)
-                    hdmi_irq_fill(output_buffer, 255, displayed_graphics_buffer_shift_x);
-                output_buffer += displayed_graphics_buffer_shift_x;
+                // Do not fetch pixels from XIP which the game window will
+                // overwrite. In the normal 224x144/144x224 modes this removes
+                // 32256 backplane bytes per frame from the HDMI IRQ.
+                const int shift_x = displayed_graphics_buffer_shift_x;
+                const int end_x = shift_x + displayed_graphics_buffer_width;
+                const int left = shift_x < 0 ? 0 : (shift_x > SCREEN_WIDTH ? SCREEN_WIDTH : shift_x);
+                const int right = end_x < left ? left : (end_x > SCREEN_WIDTH ? SCREEN_WIDTH : end_x);
 
-                //рисуем сам видеобуфер+пространство справа
-                input_buffer = &displayed_graphics_buffer[(y - displayed_graphics_buffer_shift_y) * displayed_graphics_buffer_width];
+                if (bp_row)
+                    hdmi_irq_copy(output_buffer, bp_row, (size_t)left);
+                else
+                    hdmi_irq_fill(output_buffer, 255, (size_t)left);
 
-                const volatile uint8_t* input_buffer_end = input_buffer + displayed_graphics_buffer_width;
-
-                if (displayed_graphics_buffer_shift_x < 0) input_buffer -= displayed_graphics_buffer_shift_x;
-
-                while (activ_buf_end > output_buffer) {
-                    if (input_buffer < input_buffer_end) {
-                        uint8_t i_color = *input_buffer++;
+                if (right > left) {
+                    const volatile uint8_t *input = displayed_graphics_buffer +
+                        (y - displayed_graphics_buffer_shift_y) * displayed_graphics_buffer_width +
+                        (left - shift_x);
+                    for (int x = left; x < right; ++x) {
+                        uint8_t i_color = *input++;
                         if (i_color >= BASE_HDMI_CTRL_INX) i_color -= BASE_HDMI_CTRL_INX;
-                        *output_buffer++ = i_color;
-                    } else {
-                        if (!ws_backplane_enabled)
-                            *output_buffer = 255;
-                        output_buffer++;
+                        output_buffer[x] = i_color;
                     }
                 }
+
+                if (bp_row)
+                    hdmi_irq_copy(output_buffer + right, bp_row + right, (size_t)(SCREEN_WIDTH - right));
+                else
+                    hdmi_irq_fill(output_buffer + right, 255, (size_t)(SCREEN_WIDTH - right));
 
                 break;
             }
