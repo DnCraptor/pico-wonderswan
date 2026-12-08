@@ -1131,13 +1131,15 @@ static void __no_inline_not_in_flash_func(set_flash_timing_for_clock)(uint32_t s
     const uint32_t max_flash_hz = flash_setting * 1000000u;
     uint32_t divisor = (sys_hz + max_flash_hz - (max_flash_hz >> 4) - 1) / max_flash_hz;
     if (divisor < 2) divisor = 2;
-    // Same sampling delay as pico-gameboy / pico-gamate (~4 ns).
     if (divisor > 255) divisor = 255;
-    uint32_t rxdelay = (sys_hz + 62500000u) / 125000000u;
-    if (rxdelay < 1) rxdelay = 1;
-    if (rxdelay > divisor) rxdelay = divisor;
-    if (rxdelay > 7) rxdelay = 7;
+    // Same flash timing as pico-gameboy / pico-gamate: sample at the falling
+    // SCK edge (RXDELAY = divisor half-cycles, at most 7), as the SDK boot2
+    // and the bootrom do; ~4 ns was too early for W25Q128FV (25% drive,
+    // tCLQV 6-7 ns).  Above 100 MHz one more cycle of CS setup (tSLCH 5 ns).
+    const uint32_t rxdelay = divisor < 7 ? divisor : 7;
+    const uint32_t setup = sys_hz / divisor > 100000000u ? 1u : 0u;
     qmi_hw->m[0].timing = 0x60007000u |
+        (setup << QMI_M0_TIMING_SELECT_SETUP_LSB) |
         (rxdelay << QMI_M0_TIMING_RXDELAY_LSB) |
         (divisor << QMI_M0_TIMING_CLKDIV_LSB);
     __asm volatile("dsb; isb" ::: "memory");

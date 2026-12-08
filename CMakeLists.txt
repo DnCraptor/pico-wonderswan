@@ -13,7 +13,7 @@ if (EXISTS ${picoVscode})
 endif()
 # ====================================================================================
 cmake_minimum_required(VERSION 3.13)
-set(BUILD_VERSION "1.1.2")
+set(BUILD_VERSION "1.1.3")
 set(PICO_BOARD_HEADER_DIRS ${CMAKE_CURRENT_LIST_DIR}/boards)
 
 # Select platform and board before pico_sdk_import.cmake, as in Watara/Gamate.
