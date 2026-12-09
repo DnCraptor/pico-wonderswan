@@ -7,6 +7,9 @@
 #include <hardware/sync.h>
 #if PICO_RP2350
 #include <hardware/structs/qmi.h>
+#include <hardware/structs/sysinfo.h>
+#include "flash_config.h"
+#include "flash_timing.h"
 #else
 #include <hardware/structs/ssi.h>
 #include <hardware/structs/vreg_and_chip_reset.h>
@@ -72,10 +75,31 @@ static inline __attribute__((always_inline)) void flash_xip_restore(flash_xip_st
     ssi_hw->ssienr = 1;
 }
 #endif
-static void __no_inline_not_in_flash_func(flash_command_keep_xip)(uint8_t *tx, uint8_t *rx, size_t size) {
+/* The SDK flash calls run their commands in QMI direct mode at
+   clk_sys / DIRECT_CSR.CLKDIV with no RX delay, and the boot-time XIP setup
+   they end with leaves the bootrom's boot divisor there (504 MHz / 3).  Set
+   ~12.5 MHz (the bootrom's own default at 150 MHz) before each call.  Called
+   with XIP still usable: clock_get_hz() runs from the flash. */
+static uint32_t flash_direct_div() {
+    const uint32_t d = (clock_get_hz(clk_sys) + 12499999u) / 12500000u;
+    return d > 255u ? 0u : d; /* 0 = 256 */
+}
+static inline __attribute__((always_inline)) void flash_direct_div_set(uint32_t d) {
+#if PICO_RP2350
+    hw_write_masked(&qmi_hw->direct_csr, d << QMI_DIRECT_CSR_CLKDIV_LSB, QMI_DIRECT_CSR_CLKDIV_BITS);
+#else
+    (void)d;
+#endif
+}
+static void __no_inline_not_in_flash_func(flash_command_keep_xip_div)(uint8_t *tx, uint8_t *rx, size_t size,
+                                                                       uint32_t direct_div) {
     const auto state = flash_xip_get();
+    flash_direct_div_set(direct_div);
     flash_do_cmd(tx, rx, size);
     flash_xip_restore(state);
+}
+static void flash_command_keep_xip(uint8_t *tx, uint8_t *rx, size_t size) {
+    flash_command_keep_xip_div(tx, rx, size, flash_direct_div());
 }
 static void __no_inline_not_in_flash_func(request_clock_reset)() {
     clocks_reset_magic = CLOCKS_RESET_MAGIC;
@@ -539,10 +563,13 @@ static void set_flash_timing_for_clock(uint32_t sys_hz);
 static void menu(bool game_loaded);
 
 /* Keep the selected XIP timing across both SDK flash calls. */
-static void __no_inline_not_in_flash_func(flash_write_sector_keep_qmi)(uint32_t offs, const uint8_t *data) {
+static void __no_inline_not_in_flash_func(flash_write_sector_keep_qmi)(uint32_t offs, const uint8_t *data,
+                                                                       uint32_t direct_div) {
     const auto state = flash_xip_get();
+    flash_direct_div_set(direct_div);
     flash_range_erase(offs, FLASH_SECTOR_SIZE);
     flash_xip_restore(state);
+    flash_direct_div_set(direct_div);
     flash_range_program(offs, data, FLASH_SECTOR_SIZE);
     flash_xip_restore(state);
 }
@@ -630,6 +657,7 @@ bool filebrowser_loadfile(const char pathname[256], bool show_ui = true) {
         FRESULT read_result = FR_OK;
 
         if (FR_OK == f_open(&file, pathname, FA_READ)) {
+            const uint32_t direct_div = flash_direct_div();
             multicore_lockout_start_blocking();
             static uint8_t buffer[FLASH_SECTOR_SIZE] __aligned(4);
             do {
@@ -643,7 +671,7 @@ bool filebrowser_loadfile(const char pathname[256], bool show_ui = true) {
                 if (memcmp(flash_data, buffer, sizeof(buffer)) != 0) {
                     if (rom == XIP_BASE + FLASH_TARGET_OFFSET) rom_image_damaged = true;
                     const uint32_t ints = save_and_disable_interrupts();
-                    flash_write_sector_keep_qmi(flash_target_offset, buffer);
+                    flash_write_sector_keep_qmi(flash_target_offset, buffer, direct_div);
                     restore_interrupts(ints);
 
                     if (memcmp(flash_data, buffer, sizeof(buffer)) != 0) {
@@ -1126,8 +1154,39 @@ static enum vreg_voltage selected_voltage(uint16_t mhz, int voltage) {
 }
 #endif
 
+#if PICO_RP2350
+/* The QMI window-0 timing the bootrom chose and clk_sys it was chosen for,
+   taken in flash_setup() (pico-386).  0: none. */
+static uint32_t boot_flash_timing, boot_flash_hz;
+static bool flash_timing_started; /* after the first set: core 1 / DMA may run */
+#endif
+
+/* With the boot profile (pico-386 drivers/flash-config): the boot flash rate
+   and the boot RXDELAY, chip select setup, hold and deselect times are kept
+   in nanoseconds at any clk_sys; flash_setting only lowers the rate.  Called
+   only while the current timing is right for the current clk_sys (the 64-bit
+   divisions run from the flash).  The first call (startup, no core 1, no DMA)
+   applies it with the QMI idle, as pico-386: direct mode stalls new XIP
+   transfers and BUSY waits out the one in flight. */
 static void __no_inline_not_in_flash_func(set_flash_timing_for_clock)(uint32_t sys_hz) {
 #if PICO_RP2350
+    uint32_t t;
+    if (boot_flash_hz && flash_timing_for_clock(boot_flash_timing, boot_flash_hz, sys_hz,
+                                                flash_setting * 1000000u, &t)) {
+        if (!flash_timing_started) {
+            flash_timing_started = true;
+            qmi_hw->direct_csr = QMI_DIRECT_CSR_EN_BITS;
+            while (qmi_hw->direct_csr & QMI_DIRECT_CSR_BUSY_BITS) {}
+            qmi_hw->m[0].timing = t;
+            qmi_hw->direct_csr = 0;
+            __asm volatile("dsb" ::: "memory");
+            (void)*(volatile const uint32_t *)XIP_NOCACHE_NOALLOC_BASE;
+        } else {
+            qmi_hw->m[0].timing = t;
+        }
+        __asm volatile("dsb; isb" ::: "memory");
+        return;
+    }
     const uint32_t max_flash_hz = flash_setting * 1000000u;
     uint32_t divisor = (sys_hz + max_flash_hz - (max_flash_hz >> 4) - 1) / max_flash_hz;
     if (divisor < 2) divisor = 2;
@@ -1264,6 +1323,47 @@ static bool clocks_set(uint32_t cpu_mhz, uint32_t flash, int voltage, uint32_t p
 #endif
     return ok;
 }
+
+#if PICO_RP2350
+/* flash_config_init() failed: XIP is 03h serial now.  The boot read mode had
+   no continuous read, so its registers bring it back as it was. */
+static void __no_inline_not_in_flash_func(flash_boot_mode_restore)(uint32_t timing, uint32_t rfmt, uint32_t rcmd) {
+    const uint32_t ints = save_and_disable_interrupts();
+    qmi_hw->m[0].timing = timing;
+    qmi_hw->m[0].rfmt = rfmt;
+    qmi_hw->m[0].rcmd = rcmd;
+    __asm volatile("dsb; isb" ::: "memory");
+    restore_interrupts(ints);
+}
+
+/* The flash setup of pico-386 (drivers/flash-config): the bootrom found a
+   working read mode at boot (no embedded boot2); keep its timing as the
+   reference, then set QE (31h, the other SR2 bits kept) and switch XIP to
+   EBh quad without continuous read.  QE=0 chips (W25Q128FV*IG) otherwise run
+   dual BBh with IO3 still a /HOLD input.  When QE cannot be set the boot read
+   mode comes back as it was.  Before any clock change, core 1 or DMA. */
+static void flash_setup() {
+#ifndef PSRAM_CS1_GPIO_RP2350A
+#define PSRAM_CS1_GPIO_RP2350A 19u
+#endif
+#ifndef PSRAM_CS1_GPIO_RP2350B
+#define PSRAM_CS1_GPIO_RP2350B 47u
+#endif
+    /* flash_config_init() sets the read mode of both QMI windows: keep a
+       QSPI PSRAM out of it until wonderswan_qspi_psram_init() */
+    const uint cs1 = (sysinfo_hw->package_sel & 1u) ? PSRAM_CS1_GPIO_RP2350A : PSRAM_CS1_GPIO_RP2350B;
+    gpio_put(cs1, true);
+    gpio_set_dir(cs1, GPIO_OUT);
+    gpio_set_function(cs1, GPIO_FUNC_SIO);
+    const uint32_t timing = qmi_hw->m[0].timing;
+    const uint32_t rfmt = qmi_hw->m[0].rfmt;
+    const uint32_t rcmd = qmi_hw->m[0].rcmd;
+    boot_flash_timing = timing;
+    boot_flash_hz = clock_get_hz(clk_sys);
+    if (!flash_config_init())
+        flash_boot_mode_restore(timing, rfmt, rcmd);
+}
+#endif
 
 static bool boot_overclock() {
 #if PICO_RP2040
@@ -2790,6 +2890,9 @@ static uint32_t softtv_backplane_saturate(uint32_t rgb) {
 int main() {
     const bool reset_clocks = clocks_reset_magic == CLOCKS_RESET_MAGIC;
     clocks_reset_magic = 0;
+#if PICO_RP2350
+    flash_setup();
+#endif
     boot_overclock();
     clocks_now.cpu = (uint16_t)(clock_get_hz(clk_sys) / 1000000u);
 
