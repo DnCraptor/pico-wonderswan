@@ -14,7 +14,7 @@
 #include <string.h>
 #include <io.h>
 #include "./nec/nec.h"
-#include "initialio.h"
+#include "initialIo.h"
 #include "ieeprom.h"
 #include "gpu.h"
 #include "memory.h"
