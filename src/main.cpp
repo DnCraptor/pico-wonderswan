@@ -1058,7 +1058,7 @@ static constexpr uint16_t default_cpu_mhz = 504;
 static constexpr uint16_t default_cpu_mhz = 378;
 #endif
 #if PICO_RP2350
-static constexpr uint16_t CLOCKS_FLASH_DEFAULT = 66;
+static constexpr uint16_t CLOCKS_FLASH_DEFAULT = 100;
 #else
 static constexpr uint16_t CLOCKS_FLASH_DEFAULT = 4;
 #endif
