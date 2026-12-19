@@ -12,8 +12,8 @@ if (EXISTS ${picoVscode})
     include(${picoVscode})
 endif()
 # ====================================================================================
-cmake_minimum_required(VERSION 3.13)
-set(BUILD_VERSION "1.1.4")
+cmake_minimum_required(VERSION 3.22)
+set(BUILD_VERSION "1.1.5")
 set(PICO_BOARD_HEADER_DIRS ${CMAKE_CURRENT_LIST_DIR}/boards)
 
 # Select platform and board before pico_sdk_import.cmake, as in Watara/Gamate.
@@ -61,11 +61,6 @@ pico_sdk_init()
 
 add_subdirectory(drivers/audio)
 
-add_subdirectory(drivers/ps2kbd)
-add_subdirectory(drivers/nespad)
-add_subdirectory(drivers/usbhid)
-add_subdirectory(drivers/fatfs)
-add_subdirectory(drivers/sdcard)
 add_subdirectory(drivers/psram)
 
 add_subdirectory(drivers/vga-nextgen)
@@ -132,33 +127,56 @@ pico_set_program_version(${PROJECT_NAME} ${BUILD_VERSION})
 #include_directories()
 include_directories(${PROJECT_NAME} PRIVATE src src/oswan)
 
+# Common (the pico-launcher submodule) owns the shared FATFS, SD, keyboard,
+# gamepad and USB drivers and the file browser.  The emulator keeps its own
+# renderer, audio, clocks and cartridge loader.
+if (NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/launcher/src/resident_keyboard.h")
+	message(FATAL_ERROR "Initialize/update the pico-launcher submodule (git submodule update --init launcher)")
+endif()
+add_subdirectory(launcher EXCLUDE_FROM_ALL)
+string(REGEX MATCH "^[^-]+" launcher_profile "${BUILD_NAME}")
+ch_launcher_add_common(wonderswan_common PROFILE "${launcher_profile}" HID ON)
+target_link_libraries(${PROJECT_NAME} PRIVATE wonderswan_common)
+if (PICO_PLATFORM MATCHES "^rp2350(-arm-s)?$")
+	ch_launcher_add_application_abi(${PROJECT_NAME} EMBED_RESIDENT)
+	set(ws_embed_resident ON)
+else()
+	ch_launcher_add_application_abi(${PROJECT_NAME})
+endif()
+
 IF(TFT)
 	target_link_libraries(${PROJECT_NAME} PRIVATE st7789)
 	target_compile_definitions(${PROJECT_NAME} PRIVATE TFT)
 	SET(BUILD_NAME "${BUILD_NAME}-TFT")
 	IF(ILI9341)
 		SET(BUILD_NAME "${BUILD_NAME}-ILI9341")
+		set(launcher_video TFT-ILI9341)
 		target_compile_definitions(${PROJECT_NAME} PRIVATE ILI9341)
 	ELSE()
 		SET(BUILD_NAME "${BUILD_NAME}-ST7789")
+		set(launcher_video TFT-ST7789)
 	ENDIF()
 ELSEIF(HDMI)
 	target_link_libraries(${PROJECT_NAME} PRIVATE hdmi)
 	target_compile_definitions(${PROJECT_NAME} PRIVATE HDMI)
 	SET(BUILD_NAME "${BUILD_NAME}-HDMI")
+	set(launcher_video HDMI)
 ELSEIF(TV)
 	target_compile_definitions(${PROJECT_NAME} PRIVATE TV)
 	target_link_libraries(${PROJECT_NAME} PRIVATE tv)
 	SET(BUILD_NAME "${BUILD_NAME}-TV")
+	set(launcher_video TV)
 ELSEIF(SOFTTV)
 	target_compile_definitions(${PROJECT_NAME} PRIVATE SOFTTV)
 	target_link_libraries(${PROJECT_NAME} PRIVATE tv-software)
 	SET(BUILD_NAME "${BUILD_NAME}-TV-SOFT")
+	set(launcher_video TV-SOFT)
 ELSE()
 
 	target_compile_definitions(${PROJECT_NAME} PRIVATE VGA)
 	target_link_libraries(${PROJECT_NAME} PRIVATE vga-nextgen)
 	SET(BUILD_NAME "${BUILD_NAME}-VGA")
+	set(launcher_video VGA)
 ENDIF()
 
 IF(HWAY)
@@ -180,11 +198,6 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
 		graphics
 		audio
 
-		nespad
-		usbhid
-		sdcard
-		ps2kbd
-		fatfs
 		psram
 
 		pico_runtime
@@ -201,12 +214,9 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
         hardware_flash
 
 		tinyusb_board
-		tinyusb_host
 )
 target_compile_definitions(${PROJECT_NAME} PRIVATE
         WS_CLOCK_BOARD="${PICO_BOARD}"
-		USE_PS2_KBD
-		USE_NESPAD
 		PSRAM
 		PSRAM_SPINLOCK=1
 		PSRAM_ASYNC=1
@@ -219,6 +229,13 @@ target_link_options(${PROJECT_NAME} PRIVATE -Xlinker --print-memory-usage --data
 
 pico_enable_stdio_uart(${PROJECT_NAME} 0)
 pico_enable_stdio_usb(${PROJECT_NAME} 0)
+# The normal P2 UF2 contains a board/video-matched, independently linked
+# Resident.  2 MiB is the minimum flash capacity for the packed image.
+if (ws_embed_resident)
+	ch_launcher_add_resident(wonderswan_resident INSTALLABLE
+		PROFILE "${launcher_profile}" VIDEO "${launcher_video}" HID ON FLASH_KIB 2048)
+	ch_launcher_embed_resident(${PROJECT_NAME} wonderswan_resident)
+endif()
 pico_add_extra_outputs(${PROJECT_NAME})
 
 

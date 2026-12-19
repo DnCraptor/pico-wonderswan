@@ -301,3 +301,23 @@ uint16 memory_getRomCrc(void) {
 
 uint32 ws_memory_get_sram_size(void) { return cartSramSize; }
 uint32 ws_memory_get_eeprom_size(void) { return cartEepromSize; }
+
+void ws_memory_sram_read(uint32 offset, uint8 *data, uint32 size) {
+    if (cartSramActive) {
+        if (offset >= sizeof(cartSram)) return;
+        if (size > sizeof(cartSram) - offset) size = sizeof(cartSram) - offset;
+        memcpy(data, cartSram + offset, size);
+    } else {
+        readpsram(data, (1024u << 10) + offset, size);
+    }
+}
+
+void ws_memory_sram_write(uint32 offset, const uint8 *data, uint32 size) {
+    if (cartSramActive) {
+        if (offset >= sizeof(cartSram)) return;
+        if (size > sizeof(cartSram) - offset) size = sizeof(cartSram) - offset;
+        memcpy(cartSram + offset, data, size);
+    } else {
+        writepsram((1024u << 10) + offset, (uint8_t *)data, size);
+    }
+}

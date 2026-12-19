@@ -77,16 +77,35 @@ The normal keyboard mapping includes cursor/WASD-style direction controls, `Z`/`
 
 ## File browser and controls
 
-The built-in browser can load `.ws` and `.wsc` images from the available storage devices. `F10` cycles game -> browser -> settings -> game without resetting the live core unless a new cartridge or Demo is selected. With no game loaded, it switches between browser and settings.
+The file browser and the SD, keyboard and gamepad services come from the
+`launcher` submodule (pico-launcher Common), as in the Game Boy emulator. On
+a fresh clone or after pulling an update, initialize its pinned revision
+before configuring the build:
+
+```sh
+git submodule update --init --recursive
+```
+
+The emulator keeps its own graphics, audio, cartridge and settings code. The
+browser registers `.ws`/`.wsc` cartridges, R/P recording and playback, the
+settings (F10, SELECT, START+SELECT) and Demo (B). When a compatible Resident
+started this firmware, a `.uf2` chosen in the browser is handed over to it:
+the settings are saved, a one-shot request is written, SD is unmounted and
+the board resets; only the Resident writes firmware flash. On RP2350 the UF2
+also carries a matching Resident: started directly (BOOTSEL), the firmware
+installs it once. USB keyboards keep working; USB gamepads are not read by
+Common yet (NES/SNES gamepads are).
+
+The browser loads `.ws` and `.wsc` images from the available storage devices. `F10` cycles game -> browser -> settings -> game without resetting the live core unless a new cartridge or Demo is selected. With no game loaded, it switches between browser and settings.
 
 Useful runtime hotkeys:
 
 | Key | Function |
 | --- | --- |
-| `F1..F5` | Next palette for the selected layer |
-| `Shift+F1..F5` | Previous palette for the selected layer |
-| `F6` | Shuffle colors without saving |
-| `F7` | Shuffle colors and save |
+| `F1..F5` | New random colours for one layer (Back, Screen 0, Sprites 0, Screen 1, Sprites 1); not saved, not linked to the game |
+| `Shift+F1..F5` | Next palette for that layer |
+| `F6` | New random colours on the fly; the palette settings stay as they are, nothing is saved |
+| `F7` | New random colours as Custom for every layer, saved for the current game |
 | `F8` | Save colors for the current game |
 | `F9` | Restore all defaults |
 | `F10` | Game / browser / settings |
@@ -96,6 +115,53 @@ Useful runtime hotkeys:
 | `Tab` | Change layer in the palette editor |
 | `Ctrl+F1..F8` | Save state 1..8 |
 | `Alt+F1..F8` | Load state 1..8 |
+| Gamepad `START+DOWN` | Quick save (current slot) |
+| Gamepad `START+UP` | Quick load (current slot) |
+
+In the browser `R` starts the cartridge under the cursor recording its input,
+`P` plays that recording back, `B` starts Demo from this directory.
+
+Quick save / load: hold the direction first and then press START (START
+pressed first reaches the game alone for a frame). After it START, UP and
+DOWN are hidden from the game until released. The current slot is the one of
+the menu's Save state / Load state items, or the last Ctrl/Alt+Fx.
+
+## Settings menu
+
+The same order as the other murmHandheld emulators:
+
+| Item | Meaning |
+| --- | --- |
+| Return to game | |
+| Save state / Load state | the slot (0..8) |
+| Reset to ROM select | |
+| Start recording game / Play recording game | the running cartridge is started again recording / playing its input, as R / P in the browser |
+| Demo game time, Start Demo | Demo plays the directory of the running cartridge (or the one the browser shows) |
+| Swap AB, Screen rotation, FPS overlay, Volume, Emulate Sound, Frame skip | |
+| Back / Screen 0 / Sprites 0 / Screen 1 / Sprites 1 | the palette of each layer |
+| Current palettes, Save colors for this game | the palette editor; link / unlink the colours to this game |
+| Backplane, TV system, Clocks | |
+| Default | delete the settings and offer a reboot |
+| Unlink all sticky game palettes | every `/.config/wonderswan/<ROM file>.ini` is moved to `/.config/wonderswan/unlinked/` (kept on the card) |
+| Hard Reset | reset the board |
+
+## Input recording
+
+A recording is `/.config/wonderswan/replay/<ROM file>-<checksum>.wsr`: the
+emulator state at the start (cartridge save memory included) and the keys of
+every emulated frame (`REC` and the time are shown at the bottom). A new
+recording replaces the previous one. A save state made while recording
+remembers its place in the recording: loading it cuts the recording there and
+continues along a new branch ("cancelled future"). Loading a state during
+playback ends the playback. Playback starts from the recorded cartridge save
+memory, so the game's own save is the one of the recording afterwards.
+
+## Game palettes
+
+`F7`, `F8` and "Save colors for this game" save the colours of a game as
+`/.config/wonderswan/<ROM file>.ini`. They apply to that cartridge only: the
+next one (in Demo mode too) starts from the palettes of the settings again,
+and the settings never take a game's colours.
 
 ## Clocks
 

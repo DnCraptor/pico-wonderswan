@@ -33,6 +33,10 @@ uint32	memory_getRomSize(void);
 uint16	memory_getRomCrc(void);
 uint32 ws_memory_get_sram_size(void);
 uint32 ws_memory_get_eeprom_size(void);
+/* Cartridge SRAM wherever it lives (internal SRAM for small images, the
+   backing store at 1 MiB otherwise): save states and input recordings. */
+void ws_memory_sram_read(uint32 offset, uint8 *data, uint32 size);
+void ws_memory_sram_write(uint32 offset, const uint8 *data, uint32 size);
 void	ws_memory_done(void);
 void memory_load(int fp);
 void memory_save(int fp);
