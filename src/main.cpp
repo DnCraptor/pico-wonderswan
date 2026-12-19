@@ -212,8 +212,11 @@ static FRESULT ensure_sd_mounted() {
     return ch_services_sd_mount() ? FR_OK : FR_NOT_READY;
 }
 bool reboot = false;
-/* Start/Play recording in the menu: the running cartridge is started again */
+/* Start/Play recording in the menu: as R / P in the browser.  Opened from
+   the browser (F10, SELECT, START+SELECT) it is the cartridge under the
+   cursor, opened in a game (START+SELECT) the running one. */
 static bool menu_relaunch_rom = false;
+static bool menu_from_browser = false;
 semaphore vga_start_semaphore;
 
 volatile bool ws_backplane_enabled = false;
@@ -1002,11 +1005,15 @@ void filebrowser(const char *directory = nullptr, const char *focus_name = nullp
             filebrowser_resumed_game = true;
             return;
         }
-        if (fb_action == FB_SETTINGS) {
-            menu(false);
-            if (demo_requested) return;
-        } else if (result == CH_BROWSER_ERROR) {
-            menu(false); // the settings stay reachable
+        if (fb_action == FB_SETTINGS || result == CH_BROWSER_ERROR) {
+            menu_from_browser = true;
+            menu(false); // with an error too: the settings stay reachable
+            menu_from_browser = false;
+            if (menu_relaunch_rom) { // Start/Play recording: the cursor's cartridge is loaded
+                menu_relaunch_rom = false;
+                reboot = false;
+                return;
+            }
             if (demo_requested) return;
         }
     }
@@ -2777,7 +2784,8 @@ static bool menu_item_selectable(uint index, bool game_loaded) {
     if (menu_items[index].callback == &save || menu_items[index].callback == &load)
         return game_loaded;
     if (type == START_RECORD || type == PLAY_RECORD)
-        return game_loaded && !rom_image_damaged;
+        return menu_from_browser ? is_rom_filename(fb_location.filename)
+                                 : game_loaded && !rom_image_damaged;
     return type != NONE &&
            (type != RETURN || game_loaded) &&
            (type != SHOW_PALETTES || mono_ws_rom_loaded(game_loaded)) &&
@@ -3057,7 +3065,20 @@ static void menu(bool game_loaded) {
                     case START_RECORD:
                     case PLAY_RECORD:
                         if (gamepad1_bits.start && menu_item_selectable(i, game_loaded)) {
-                            // as R / P in the browser, for the running cartridge
+                            if (menu_from_browser) {
+                                // the cartridge under the browser cursor
+                                static char path[sizeof(fb_location.directory) + sizeof(fb_location.filename)];
+                                snprintf(path, sizeof(path), "%s\\%s", fb_location.directory, fb_location.filename);
+                                if (!filebrowser_loadfile(path)) {
+                                    clrScr(0);
+                                    snprintf(footer, TEXTMODE_COLS, ":: %s ::", PICO_PROGRAM_NAME);
+                                    draw_text(footer, TEXTMODE_COLS / 2 - strlen(footer) / 2, 0, 11, 1);
+                                    snprintf(footer, TEXTMODE_COLS, ":: %s build %s %s ::", PICO_PROGRAM_VERSION_STRING, __DATE__, __TIME__);
+                                    draw_text(footer, TEXTMODE_COLS / 2 - strlen(footer) / 2, TEXTMODE_ROWS - 1, 11, 1);
+                                    while (gamepad1_bits.start) sleep_ms(10);
+                                    break;
+                                }
+                            }
                             replay_launch = item->type == START_RECORD ? REPLAY_LAUNCH_RECORD
                                                                        : REPLAY_LAUNCH_PLAY;
                             menu_relaunch_rom = true;
@@ -3522,7 +3543,11 @@ int main() {
                     filebrowser_resumed_game = false;
                     /* Browser F10 -> settings; settings F10 -> the live core.
                        A closed browser goes straight back to the game. */
-                    if (fb_action == FB_SETTINGS) menu(true);
+                    if (fb_action == FB_SETTINGS) {
+                        menu_from_browser = true;
+                        menu(true);
+                        menu_from_browser = false;
+                    }
                     if (reboot) continue;
                     if (resume_demo) {
                         demo_active = true;

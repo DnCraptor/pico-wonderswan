@@ -135,7 +135,7 @@ The same order as the other murmHandheld emulators:
 | Return to game | |
 | Save state / Load state | the slot (0..8) |
 | Reset to ROM select | |
-| Start recording game / Play recording game | the running cartridge is started again recording / playing its input, as R / P in the browser |
+| Start recording game / Play recording game | as R / P in the browser: the cartridge under the browser cursor (the menu opened from the browser) or the running one (opened in a game) is started recording / playing its input |
 | Demo game time, Start Demo | Demo plays the directory of the running cartridge (or the one the browser shows) |
 | Swap AB, Screen rotation, FPS overlay, Volume, Emulate Sound, Frame skip | |
 | Back / Screen 0 / Sprites 0 / Screen 1 / Sprites 1 | the palette of each layer |
