@@ -1095,36 +1095,43 @@ static bool flash_timing_started; /* after the first set: core 1 / DMA may run *
 static void __no_inline_not_in_flash_func(set_flash_timing_for_clock)(uint32_t sys_hz) {
 #if PICO_RP2350
     uint32_t t;
-    if (boot_flash_hz && flash_timing_for_clock(boot_flash_timing, boot_flash_hz, sys_hz,
-                                                flash_setting * 1000000u, &t)) {
-        if (!flash_timing_started) {
-            flash_timing_started = true;
-            qmi_hw->direct_csr = QMI_DIRECT_CSR_EN_BITS;
-            while (qmi_hw->direct_csr & QMI_DIRECT_CSR_BUSY_BITS) {}
-            qmi_hw->m[0].timing = t;
-            qmi_hw->direct_csr = 0;
-            __asm volatile("dsb" ::: "memory");
-            (void)*(volatile const uint32_t *)XIP_NOCACHE_NOALLOC_BASE;
-        } else {
-            qmi_hw->m[0].timing = t;
-        }
-        __asm volatile("dsb; isb" ::: "memory");
-        return;
+    /* The boot profile keeps the boot flash rate (about 50 MHz: the bootrom's
+       divisor 3 at 150 MHz) and could only lower it: "Flash max" above that
+       did nothing.  Above the boot rate the divisor follows "Flash max", as
+       before the boot profile (pico-gamate timing, below). */
+    uint32_t boot_div = (boot_flash_timing & QMI_M0_TIMING_CLKDIV_BITS) >> QMI_M0_TIMING_CLKDIV_LSB;
+    if (!boot_div) boot_div = 256u;
+    const bool above_boot_rate = boot_flash_hz && flash_setting * 1000000u > boot_flash_hz / boot_div;
+    if (!boot_flash_hz || above_boot_rate ||
+        !flash_timing_for_clock(boot_flash_timing, boot_flash_hz, sys_hz,
+                                flash_setting * 1000000u, &t)) {
+        const uint32_t max_flash_hz = flash_setting * 1000000u;
+        uint32_t divisor = (sys_hz + max_flash_hz - (max_flash_hz >> 4) - 1) / max_flash_hz;
+        if (divisor < 2) divisor = 2;
+        if (divisor > 255) divisor = 255;
+        // Same flash timing as pico-gameboy / pico-gamate: sample at the falling
+        // SCK edge (RXDELAY = divisor half-cycles, at most 7), as the SDK boot2
+        // and the bootrom do; ~4 ns was too early for W25Q128FV (25% drive,
+        // tCLQV 6-7 ns).  Above 100 MHz one more cycle of CS setup (tSLCH 5 ns).
+        const uint32_t rxdelay = divisor < 7 ? divisor : 7;
+        const uint32_t setup = sys_hz / divisor > 100000000u ? 1u : 0u;
+        t = 0x60007000u |
+            (setup << QMI_M0_TIMING_SELECT_SETUP_LSB) |
+            (rxdelay << QMI_M0_TIMING_RXDELAY_LSB) |
+            (divisor << QMI_M0_TIMING_CLKDIV_LSB);
     }
-    const uint32_t max_flash_hz = flash_setting * 1000000u;
-    uint32_t divisor = (sys_hz + max_flash_hz - (max_flash_hz >> 4) - 1) / max_flash_hz;
-    if (divisor < 2) divisor = 2;
-    if (divisor > 255) divisor = 255;
-    // Same flash timing as pico-gameboy / pico-gamate: sample at the falling
-    // SCK edge (RXDELAY = divisor half-cycles, at most 7), as the SDK boot2
-    // and the bootrom do; ~4 ns was too early for W25Q128FV (25% drive,
-    // tCLQV 6-7 ns).  Above 100 MHz one more cycle of CS setup (tSLCH 5 ns).
-    const uint32_t rxdelay = divisor < 7 ? divisor : 7;
-    const uint32_t setup = sys_hz / divisor > 100000000u ? 1u : 0u;
-    qmi_hw->m[0].timing = 0x60007000u |
-        (setup << QMI_M0_TIMING_SELECT_SETUP_LSB) |
-        (rxdelay << QMI_M0_TIMING_RXDELAY_LSB) |
-        (divisor << QMI_M0_TIMING_CLKDIV_LSB);
+    if (!flash_timing_started) {
+        // startup, no core 1 / DMA: change the timing with the QMI idle
+        flash_timing_started = true;
+        qmi_hw->direct_csr = QMI_DIRECT_CSR_EN_BITS;
+        while (qmi_hw->direct_csr & QMI_DIRECT_CSR_BUSY_BITS) {}
+        qmi_hw->m[0].timing = t;
+        qmi_hw->direct_csr = 0;
+        __asm volatile("dsb" ::: "memory");
+        (void)*(volatile const uint32_t *)XIP_NOCACHE_NOALLOC_BASE;
+    } else {
+        qmi_hw->m[0].timing = t;
+    }
     __asm volatile("dsb; isb" ::: "memory");
 #else
     (void)sys_hz;
