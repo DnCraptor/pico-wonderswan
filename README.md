@@ -93,8 +93,8 @@ started this firmware, a `.uf2` chosen in the browser is handed over to it:
 the settings are saved, a one-shot request is written, SD is unmounted and
 the board resets; only the Resident writes firmware flash. On RP2350 the UF2
 also carries a matching Resident: started directly (BOOTSEL), the firmware
-installs it once. USB keyboards keep working; USB gamepads are not read by
-Common yet (NES/SNES gamepads are).
+installs it once. USB keyboards and USB gamepads (XInput, DualShock 4 /
+DualSense, HID pads) are read by Common; a USB pad acts as an SNES pad.
 
 The browser loads `.ws` and `.wsc` images from the available storage devices. `F10` cycles game -> browser -> settings -> game without resetting the live core unless a new cartridge or Demo is selected. With no game loaded, it switches between browser and settings.
 
@@ -217,6 +217,13 @@ HWAY=ON/OFF
 Only one release video backend and one release audio backend should be selected for a particular firmware image. PWM is selected when I2S and HWAY are disabled.
 
 The project currently uses Raspberry Pi Pico SDK 2.3.1 and an Arm GNU 14.2 toolchain configuration.
+
+## TODO:
+
+- [ ] RP2040 builds (m1p1, m2p1, PCp1, z0p1): static RAM does not fit (overflow
+  ~189 KB already before the launcher integration, 6eeac9a). Needs `.ws`-only
+  mode without the WonderSwan Color tile caches (128 KB), one frame buffer
+  instead of three (96 KB), cartridge SRAM in PSRAM (32 KB).
 
 ## Hardware projects
 
