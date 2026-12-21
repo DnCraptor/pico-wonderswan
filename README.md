@@ -95,6 +95,7 @@ the board resets; only the Resident writes firmware flash. On RP2350 the UF2
 also carries a matching Resident: started directly (BOOTSEL), the firmware
 installs it once. USB keyboards and USB gamepads (XInput, DualShock 4 /
 DualSense, HID pads) are read by Common; a USB pad acts as an SNES pad.
+Murmulator I2C joysticks on the NES connector (Wii, PCF8574/PCF8575 and MCP23017 button boards, NES and SEGA pads through them) are found at power-on and read the same way.
 
 The browser loads `.ws` and `.wsc` images from the available storage devices. `F10` cycles game -> browser -> settings -> game without resetting the live core unless a new cartridge or Demo is selected. With no game loaded, it switches between browser and settings.
 
