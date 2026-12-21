@@ -217,7 +217,7 @@ HWAY=ON/OFF
 
 Only one release video backend and one release audio backend should be selected for a particular firmware image. PWM is selected when I2S and HWAY are disabled.
 
-The project currently uses Raspberry Pi Pico SDK 2.3.1 and an Arm GNU 14.2 toolchain configuration.
+The project currently uses Raspberry Pi Pico SDK 2.2.0 and an Arm GNU 14.2 toolchain configuration.
 
 ## TODO:
 
