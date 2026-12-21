@@ -40,6 +40,7 @@
 #include "ui/ui_input.h"
 #include "ui/ui_widgets.h"
 #include "qspi_psram.h"
+#include "activity_led.h"
 
 extern "C" {
 #include "ws.h"
@@ -710,9 +711,6 @@ bool filebrowser_loadfile(const char pathname[256], bool show_ui = true) {
                 }
 
                 total_read += bytes_read;
-                #ifdef PICO_DEFAULT_LED_PIN
-                gpio_put(PICO_DEFAULT_LED_PIN, flash_target_offset >> 13 & 1);
-                #endif
                 flash_target_offset += FLASH_SECTOR_SIZE;
             } while (bytes_read != 0);
             multicore_lockout_end_blocking();
@@ -721,9 +719,6 @@ bool filebrowser_loadfile(const char pathname[256], bool show_ui = true) {
         } else {
             read_result = FR_NO_FILE;
         }
-        #ifdef PICO_DEFAULT_LED_PIN
-        gpio_put(PICO_DEFAULT_LED_PIN, true);
-        #endif
         load_ok = read_result == FR_OK && total_read == load_size;
         if (load_ok)
             rom = XIP_BASE + FLASH_TARGET_OFFSET;
@@ -3299,6 +3294,7 @@ static uint32_t softtv_backplane_saturate(uint32_t rgb) {
 #endif
 
 int main() {
+    activity_led_init(); // the LED: SD card and flash erase/program only
     launcher_owner = ch_launcher_take_owner((uint32_t)(uintptr_t)&__flash_binary_start);
 #if CH_EMBEDDED_RESIDENT
     ws_install_resident();
@@ -3353,10 +3349,6 @@ int main() {
     }
     if (reset_clocks && mount_passed) clocks_delete_config();
 
-#ifdef PICO_DEFAULT_LED_PIN
-    gpio_init(PICO_DEFAULT_LED_PIN);
-    gpio_set_dir(PICO_DEFAULT_LED_PIN, GPIO_OUT);
-#endif
 
 #if PICO_RP2350
     if (wonderswan_qspi_psram_init())
@@ -3372,14 +3364,6 @@ int main() {
         if (clocks_load_config(saved) && !(saved == clocks_now))
             clocks_apply(saved);
     }
-#ifdef PICO_DEFAULT_LED_PIN
-    for (int i = 0; i < 6; i++) {
-        sleep_ms(33);
-        gpio_put(PICO_DEFAULT_LED_PIN, true);
-        sleep_ms(33);
-        gpio_put(PICO_DEFAULT_LED_PIN, false);
-    }
-#endif
     bool rom_selected_from_live_browser = false;
 #if START_FROM_DEMO
     /* Start directly in Demo mode. Demo owns ROM discovery/loading itself,

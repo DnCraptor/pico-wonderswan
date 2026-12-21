@@ -13,7 +13,7 @@ if (EXISTS ${picoVscode})
 endif()
 # ====================================================================================
 cmake_minimum_required(VERSION 3.22)
-set(BUILD_VERSION "1.1.6")
+set(BUILD_VERSION "1.1.7")
 set(PICO_BOARD_HEADER_DIRS ${CMAKE_CURRENT_LIST_DIR}/boards)
 
 # Select platform and board before pico_sdk_import.cmake, as in Watara/Gamate.
@@ -224,6 +224,11 @@ target_compile_definitions(${PROJECT_NAME} PRIVATE
 
 
 target_link_options(${PROJECT_NAME} PRIVATE -Xlinker --print-memory-usage --data-sections --function-sections)
+# The built-in LED shows the SD card and flash erase/program work
+# (src/activity_led.c); XIP reads do not touch it.
+target_link_options(${PROJECT_NAME} PRIVATE
+	-Wl,--wrap=disk_initialize -Wl,--wrap=disk_read -Wl,--wrap=disk_write -Wl,--wrap=disk_ioctl
+	-Wl,--wrap=flash_range_erase -Wl,--wrap=flash_range_program)
 #add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
 #		COMMAND arm-none-eabi-size --format=berkeley "../bin/Debug/${BUILD_NAME}.elf")
 

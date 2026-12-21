@@ -163,6 +163,12 @@ memory, so the game's own save is the one of the recording afterwards.
 next one (in Demo mode too) starts from the palettes of the settings again,
 and the settings never take a game's colours.
 
+## Activity LED
+
+The built-in LED is on only while the SD card is accessed or the flash is
+erased or programmed (a cartridge written to the flash, the settings and
+saves on the card); XIP reads of the flash and the PSRAM do not light it.
+
 ## Clocks
 
 The settings menu shows the actual CPU and flash clocks. Open `Clocks` to
