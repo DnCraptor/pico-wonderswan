@@ -86,6 +86,12 @@ before configuring the build:
 git submodule update --init --recursive
 ```
 
+Configure then checks out the current pico-launcher `main` in `launcher/`
+(CMake option `LAUNCHER_FOLLOW_MAIN`, ON by default), so a launcher change
+needs no new submodule revision here. Without network or with local changes
+in `launcher/` the build uses what is checked out; `-DLAUNCHER_FOLLOW_MAIN=OFF`
+builds the recorded revision (release builds).
+
 The emulator keeps its own graphics, audio, cartridge and settings code. The
 browser registers `.ws`/`.wsc` cartridges, R/P recording and playback, the
 settings (F10, SELECT, START+SELECT) and Demo (B). When a compatible Resident
