@@ -33,6 +33,7 @@
 #include "resident_services.h"
 #include "resident_keyboard.h"
 #include "launcher_client.h"
+#include "resident_high.h"
 #if CH_EMBEDDED_RESIDENT
 #include "resident_activate_hw.h"
 #include "resident_direct_boot.h"
@@ -66,7 +67,7 @@ extern "C" void ch_application_menu_entry(void);
 static boot_info_t launcher_boot_info;
 static bool launcher_boot_info_valid;
 static ch_install_result_t launcher_install_result = CH_INSTALL_DENIED;
-static bool launcher_install_attempted;
+static bool launcher_install_failed; // reported by the browser
 
 // Capture the ROM's original boot route before SDK bootrom reset or any
 // emulator initialization. No flash write or high-XIP probe at this stage.
@@ -83,19 +84,26 @@ static bool ws_direct_boot() {
         (uintptr_t)__ch_resident_bundle_start__, (uintptr_t)&ch_application_menu_entry);
 }
 
-/* A direct (BOOTSEL) start installs the embedded Resident once */
-static void ws_install_resident() {
+/* The Resident stays in this image. When another firmware is chosen in the
+   browser, it leaves an order and resets; here, before anything else uses the
+   flash, the Resident is copied to the top and gets control to flash the UF2.
+   What is already there is identified first (ws_browser_firmware() asks).
+   An ordinary start writes nothing to the top flash (as pico-nes). */
+static void ws_run_install_order() {
+    const ch_install_order_t order = ch_launcher_take_install();
+    if (!order.pending) return;
+    launcher_install_failed = true; // success never returns
     if (launcher_owner.command || !ws_direct_boot()) return;
-    launcher_install_attempted = true;
     // One temporary internal SRAM sector, not the core0 stack.
     auto *sector = (uint32_t *)malloc(CH_BUNDLE_SECTOR_SIZE);
     if (!sector) {
         launcher_install_result = CH_INSTALL_INVALID;
         return;
     }
-    launcher_install_result = ch_resident_activate_embedded(CH_INSTALL_DIRECT,
-        __vectors[1], CH_EMBEDDED_PROFILE, CH_EMBEDDED_VIDEO, CH_EMBEDDED_FLAGS, sector);
-    free(sector); // success reboots into Resident and never returns
+    launcher_install_result = ch_resident_activate_request(CH_INSTALL_DIRECT,
+        __vectors[1], CH_EMBEDDED_PROFILE, CH_EMBEDDED_VIDEO, CH_EMBEDDED_FLAGS, sector,
+        order.overwrite_unknown, &order.hash);
+    free(sector);
 }
 #endif
 #define FLASH_TARGET_OFFSET (2u * 1024u * 1024u)
@@ -873,43 +881,62 @@ static bool ws_browser_demo(void *, const ch_browser_selection_t *sel) {
     return true;
 }
 
+static bool firmware_message(const char *line1, const char *line2) {
+    ui_message_box("Firmware", line1, line2, 38, 13, 1);
+    sleep_ms(2500);
+    return false;
+}
+
+/* Another firmware is flashed by the launcher's Resident from the top of the
+   flash: the one that started this firmware, or the copy embedded in this
+   image (copied there on demand, as pico-nes). */
 static bool ws_browser_firmware(void *, const char *path) {
     const uint32_t image_start = (uint32_t)(uintptr_t)&__flash_binary_start;
-    if (!ch_launcher_owner_valid(launcher_owner, image_start)) {
+    const bool resident = ch_launcher_owner_valid(launcher_owner, image_start);
+    uint32_t command = CH_HANDOFF_FLASH, hash;
+    if (!resident) {
+        const ch_high_kind_t high = ch_high_identify_flash();
 #if CH_EMBEDDED_RESIDENT
-        char detail[36];
-        if (launcher_install_attempted) {
-            snprintf(detail, sizeof detail, "Activation status: %u", (unsigned)launcher_install_result);
-            ui_message_box("Firmware", "Resident activation failed", detail, 38, 13, 1);
-        } else {
+        const bool direct = ws_direct_boot();
+        if (high == CH_HIGH_MOS)
+            return firmware_message("Murmulator OS is in the top flash",
+                                    direct ? "Kept. Flash this UF2 by BOOTSEL"
+                                           : "Hard Reset, then run the UF2 there");
+        if (!direct) {
+            char detail[36];
             snprintf(detail, sizeof detail, "ROM:%d T:%02x P:%d U:%08lx",
                 launcher_boot_info_valid, (unsigned)launcher_boot_info.boot_type,
                 (int)launcher_boot_info.partition, (unsigned long)launcher_boot_info.reboot_params[0]);
-            ui_message_box("Firmware", "Direct boot not confirmed", detail, 38, 13, 1);
+            return firmware_message("Started by another loader", detail);
+        }
+        command = CH_HANDOFF_INSTALL;
+        if (high == CH_HIGH_UNKNOWN) {
+            if (!ch_browser_confirm("Unknown data in the top flash",
+                                    "Overwrite it with the launcher?",
+                                    "Enter/START = Yes  Esc/SELECT = No"))
+                return false;
+            command = CH_HANDOFF_INSTALL_OVER;
         }
 #else
-        ui_message_box("Firmware", "Resident launcher not confirmed",
-                       "Start WS from updated launcher", 38, 13, 1);
+        return firmware_message(high == CH_HIGH_MOS ? "Murmulator OS is in the top flash"
+                                                    : "Resident launcher not confirmed",
+                                high == CH_HIGH_MOS ? "Hard Reset, then run the UF2 there"
+                                                    : "Start WS from updated launcher");
 #endif
-        sleep_ms(1500);
-        return false;
     }
     save_config();
-    uint32_t hash;
-    if (!ch_launcher_prepare_flash(launcher_owner, image_start, path, &hash)) {
-        ui_message_box("Firmware", "Cannot prepare UF2 request",
-                       "No flash changes made", 38, 13, 1);
-        sleep_ms(1500);
-        return false;
-    }
+    if (!(resident ? ch_launcher_prepare_flash(launcher_owner, image_start, path, &hash)
+                   : ch_launcher_write_request(path, &hash)))
+        return firmware_message("Cannot prepare UF2 request", "No flash changes made");
+    if (!resident)
+        ui_message_box("Firmware", "Copying the launcher...", "The screen goes dark meanwhile",
+                       38, 15, 1);
     if (!ch_services_sd_unmount()) {
         f_unlink(CH_HANDOFF_REQUEST_FILE);
-        ui_message_box("Firmware", "Cannot unmount SD",
-                       "No flash changes made", 38, 13, 1);
-        sleep_ms(1500);
-        return false;
+        return firmware_message("Cannot unmount SD", "No flash changes made");
     }
-    ch_handoff_set(CH_HANDOFF_FLASH, hash);
+    if (!resident) sleep_ms(1000); // the message above
+    ch_handoff_set(command, hash);
     hard_reset();
     return false; // reset never returns
 }
@@ -921,7 +948,7 @@ static const char *const *ws_browser_help(void *, size_t *count) {
         "R/P          Record/play selected ROM",
         "B (pad), Z   Demo of this folder",
         "SELECT, F10, START+SELECT  Settings",
-        "UF2          Start WS from updated Resident",
+        "UF2          Flash and start it (launcher)",
         "",
         "In a game:",
         "F1..F5       Random colours of a layer",
@@ -980,8 +1007,17 @@ void filebrowser(const char *directory = nullptr, const char *focus_name = nullp
         if (wonderswan_qspi_psram_available()) storage |= CH_UI_STORAGE_PSRAM;
 #endif
         ui_browser_set_storage_services(storage);
-        const auto result = ui_video_bind(&video) ? ch_browser_run_ex(&callbacks, &options)
-                                                  : CH_BROWSER_ERROR;
+        const bool bound = ui_video_bind(&video);
+#if CH_EMBEDDED_RESIDENT
+        if (bound && launcher_install_failed) { // the order of the last start was not done
+            char detail[36];
+            snprintf(detail, sizeof detail, "Status: %u", (unsigned)launcher_install_result);
+            launcher_install_failed = false;
+            firmware_message(launcher_install_result == CH_INSTALL_OCCUPIED
+                                 ? "The top flash is occupied" : "Cannot copy the launcher", detail);
+        }
+#endif
+        const auto result = bound ? ch_browser_run_ex(&callbacks, &options) : CH_BROWSER_ERROR;
         ui_video_unbind();
         ui_input_flush();
         filebrowser_active = false;
@@ -2950,8 +2986,11 @@ static void menu(bool game_loaded) {
     draw_text(footer, TEXTMODE_COLS / 2 - strlen(footer) / 2, TEXTMODE_ROWS - 1, 11, 1);
     /* a launcher started this firmware (/.firmware): Hard Reset returns there */
     FILINFO marker;
-    const bool return_to_launcher = f_stat("/.firmware", &marker) == FR_OK &&
-                                    !(marker.fattrib & AM_DIR);
+    const bool return_to_launcher =
+#if CH_EMBEDDED_RESIDENT
+        !ws_direct_boot() && // nobody to return to: the marker is a leftover
+#endif
+        f_stat("/.firmware", &marker) == FR_OK && !(marker.fattrib & AM_DIR);
     uint current_item = 0;
     while (!menu_item_selectable(current_item, game_loaded)) // Return without a game
         current_item = (current_item + 1) % MENU_ITEMS_NUMBER;
@@ -3297,7 +3336,7 @@ int main() {
     activity_led_init(); // the LED: SD card and flash erase/program only
     launcher_owner = ch_launcher_take_owner((uint32_t)(uintptr_t)&__flash_binary_start);
 #if CH_EMBEDDED_RESIDENT
-    ws_install_resident();
+    ws_run_install_order();
 #endif
     const bool reset_clocks = clocks_reset_magic == CLOCKS_RESET_MAGIC;
     clocks_reset_magic = 0;
@@ -3312,6 +3351,9 @@ int main() {
     if (mount_passed) {
         f_mkdir("/tmp");
         load_config();
+#if CH_EMBEDDED_RESIDENT
+        if (launcher_install_failed) f_unlink(CH_HANDOFF_REQUEST_FILE); // the order was not done
+#endif
     }
     if (!global_palette_valid) init_custom_palette_from_default();
     palette_cfg_capture(); // the palette of the settings

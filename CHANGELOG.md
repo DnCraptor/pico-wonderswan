@@ -1,3 +1,9 @@
+# Unreleased
+
+- The launcher is no longer written to the top flash when the emulator starts: it stays inside the firmware and is copied there only to flash another `.uf2` chosen in the browser (as pico-nes; pico-launcher ce9395a)
+- The top flash is checked first: Murmulator OS / MOS2 is kept, unknown data is overwritten only after a "Yes"
+- "Return to launcher" only when a launcher started the firmware (a `/.firmware` left on the card is ignored after flashing by BOOTSEL)
+
 # v1.0.6
 
 - Added RP2350 support and release targets for m1p2, m2p2, PCp2 and z0p2.

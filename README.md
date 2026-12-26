@@ -94,12 +94,16 @@ builds the recorded revision (release builds).
 
 The emulator keeps its own graphics, audio, cartridge and settings code. The
 browser registers `.ws`/`.wsc` cartridges, R/P recording and playback, the
-settings (F10, SELECT, START+SELECT) and Demo (B). When a compatible Resident
-started this firmware, a `.uf2` chosen in the browser is handed over to it:
-the settings are saved, a one-shot request is written, SD is unmounted and
-the board resets; only the Resident writes firmware flash. On RP2350 the UF2
-also carries a matching Resident: started directly (BOOTSEL), the firmware
-installs it once. USB keyboards and USB gamepads (XInput, DualShock 4 /
+settings (F10, SELECT, START+SELECT) and Demo (B). A `.uf2` chosen in the browser is
+flashed by the launcher. When the launcher started this firmware, it gets
+control at once (the settings are saved, a one-shot request is written, SD is
+unmounted and the board resets). Otherwise (flashed by BOOTSEL) the copy of
+the launcher inside this firmware is used: it stays in the lower flash and is
+copied to the top 256 KB only when a `.uf2` is chosen, where it flashes the
+file; starting the emulator writes nothing there (as pico-nes). The top flash
+is identified first: Murmulator OS / MOS2 is kept (run the `.uf2` from the OS
+or by BOOTSEL), unknown data is overwritten only after a "Yes". "Return to
+launcher" is offered only when a launcher started this firmware. USB keyboards and USB gamepads (XInput, DualShock 4 /
 DualSense, HID pads) are read by Common; a USB pad acts as an SNES pad.
 Murmulator I2C joysticks on the NES connector (Wii, PCF8574/PCF8575 and MCP23017 button boards, NES and SEGA pads through them) are found at power-on and read the same way.
 
