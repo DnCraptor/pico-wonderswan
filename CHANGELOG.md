@@ -1,5 +1,6 @@
 # Unreleased
 
+- fix: no picture / hang at the browser (HDMI) with the launcher on demand: the core 0 stack ran into the HDMI handler's pointers in SCRATCH_Y. `main()` kept 1.2 KB of buffers of functions inlined into it (game palette, replay, config); with the browser of the launcher under it 12 bytes of the stack were left, and the new message took them. These functions are not inlined now: 1 KB of the stack is free at the browser (measured in picoem)
 - The launcher is no longer written to the top flash when the emulator starts: it stays inside the firmware and is copied there only to flash another `.uf2` chosen in the browser (as pico-nes; pico-launcher ce9395a)
 - The top flash is checked first: Murmulator OS / MOS2 is kept, unknown data is overwritten only after a "Yes"
 - "Return to launcher" only when a launcher started the firmware (a `/.firmware` left on the card is ignored after flashing by BOOTSEL)

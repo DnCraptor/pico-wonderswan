@@ -89,7 +89,7 @@ static bool ws_direct_boot() {
    flash, the Resident is copied to the top and gets control to flash the UF2.
    What is already there is identified first (ws_browser_firmware() asks).
    An ordinary start writes nothing to the top flash (as pico-nes). */
-static void ws_run_install_order() {
+static void __noinline ws_run_install_order() { // not inlined: main() keeps no frame of it
     const ch_install_order_t order = ch_launcher_take_install();
     if (!order.pending) return;
     launcher_install_failed = true; // success never returns
@@ -887,6 +887,18 @@ static bool firmware_message(const char *line1, const char *line2) {
     return false;
 }
 
+#if CH_EMBEDDED_RESIDENT
+/* The order of the last start was not done (see ws_run_install_order()).  Not
+   inlined: the browser below runs with the frame of its caller on the stack. */
+static void __noinline firmware_order_failed() {
+    char detail[36];
+    snprintf(detail, sizeof detail, "Status: %u", (unsigned)launcher_install_result);
+    launcher_install_failed = false;
+    firmware_message(launcher_install_result == CH_INSTALL_OCCUPIED
+                         ? "The top flash is occupied" : "Cannot copy the launcher", detail);
+}
+#endif
+
 /* Another firmware is flashed by the launcher's Resident from the top of the
    flash: the one that started this firmware, or the copy embedded in this
    image (copied there on demand, as pico-nes). */
@@ -1009,13 +1021,7 @@ void filebrowser(const char *directory = nullptr, const char *focus_name = nullp
         ui_browser_set_storage_services(storage);
         const bool bound = ui_video_bind(&video);
 #if CH_EMBEDDED_RESIDENT
-        if (bound && launcher_install_failed) { // the order of the last start was not done
-            char detail[36];
-            snprintf(detail, sizeof detail, "Status: %u", (unsigned)launcher_install_result);
-            launcher_install_failed = false;
-            firmware_message(launcher_install_result == CH_INSTALL_OCCUPIED
-                                 ? "The top flash is occupied" : "Cannot copy the launcher", detail);
-        }
+        if (bound && launcher_install_failed) firmware_order_failed();
 #endif
         const auto result = bound ? ch_browser_run_ex(&callbacks, &options) : CH_BROWSER_ERROR;
         ui_video_unbind();
@@ -1541,7 +1547,7 @@ static void replay_read_next(void) {
 
 /* After ws_reset(): a recording starts from this state, a playback loads the
    recorded one (cartridge save memory included). */
-static bool replay_start(bool record, bool controls_flipped) {
+static bool __noinline replay_start(bool record, bool controls_flipped) {
     replay_stop();
     if (ensure_sd_mounted() != FR_OK) return false;
     char path[256];
@@ -2203,7 +2209,7 @@ static uint8_t palette_mode_to_config(uint8_t mode) {
     return mode <= PALETTE_CUSTOM ? mode : PALETTE_DEFAULT;
 }
 
-static bool load_config(void) {
+static bool __noinline load_config(void) {
     /* main() loads config before core1 initializes the video backend, so touch
        only plain state here (no palette/video functions). Missing file and
        unknown keys are non-fatal: whatever is absent keeps its default. */
@@ -2306,7 +2312,12 @@ static bool game_palette_ini_path(char *path, size_t size) {
     return snprintf(path, size, "/.config/wonderswan/%s.ini", base) > 0;
 }
 
-static bool game_palette_exists(void) {
+/* The functions below with large buffers are called once from main(); inlined
+   there, the buffers stayed in the frame of main() for good (1264 bytes), and
+   with the browser of Common under it the core 0 stack (SCRATCH_Y, shared with
+   the HDMI handler's code and pointers) had 12 bytes left.  Not inlined, they
+   take the stack only while they run. */
+static bool __noinline game_palette_exists(void) {
     char path[256];
     FILINFO info;
     return game_palette_ini_path(path, sizeof(path)) && f_stat(path, &info) == FR_OK;
@@ -2348,7 +2359,7 @@ static bool game_palette_write(void) {
     return fr == FR_OK && written == (UINT)len && close_fr == FR_OK;
 }
 
-static bool game_palette_read(void) {
+static bool __noinline game_palette_read(void) {
     char path[256];
     if (!game_palette_ini_path(path, sizeof(path))) return false;
     if (f_open(&file, path, FA_READ) != FR_OK) return false;
