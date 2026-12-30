@@ -231,7 +231,8 @@ Not in the releases:
   ~189 KB already before the launcher integration, 6eeac9a). Needs `.ws`-only
   mode without the WonderSwan Color tile caches (128 KB), one frame buffer
   instead of three (96 KB), cartridge SRAM in PSRAM (32 KB).
-- [ ] TV (`-DTV=ON`, hardware composite): does not link. `font_6x8` (2 KB,
+- [ ] TV (`-DTV=ON`: R, G, B and sync at the line rate of a TV, for an RGB
+  input; the composite output is TV-SOFT): does not link. `font_6x8` (2 KB,
   `drivers/graphics/font6x8.h:4`) and `conv_color` (512 B,
   `drivers/tv/tv.c:117`) are in SCRATCH_X with the 2 KB stack of core 1: 512
   bytes too many. After that: the picture is drawn without `shift_y` and the
