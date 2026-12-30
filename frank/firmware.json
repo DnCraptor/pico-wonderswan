@@ -1,0 +1,57 @@
+{
+  "$schema": "https://raw.githubusercontent.com/rh1tech/frank-firmware/main/schema/firmware.schema.json",
+  "schema": 1,
+  "slug": "pico-wonderswan",
+  "name": "pico-wonderswan",
+  "category": "console",
+  "authors": [
+    "DnCraptor",
+    "xrip"
+  ],
+  "psram": "optional",
+  "audio": [
+    "I2S",
+    "PWM"
+  ],
+  "text": {
+    "en": {
+      "excerpt": "Bandai WonderSwan and WonderSwan Color, with save states, input recording, colour palettes and a picture of the console around the game.",
+      "summary": "A WonderSwan and WonderSwan Color emulator based on the Oswan core, for RP2350 boards. Put the games (.ws, .wsc) on the SD card and choose one in the browser. With a QSPI PSRAM the cartridge is loaded there; without it, into flash.",
+      "highlights": [
+        "HDMI, VGA or a TV, depending on the file.",
+        "Save states in slots, quick save and load from the gamepad; input recording and playback.",
+        "A picture of the console around the game; the screen is turned for vertical games.",
+        "A colour palette for each layer, random colours, and a palette saved for each game.",
+        "Sound through I2S, PWM or a hardware AY-3-8910 with a PCM DAC.",
+        "PS/2 and USB keyboards, NES, USB and I2C gamepads.",
+        "The CPU, flash and PSRAM clocks are set in the menu."
+      ]
+    },
+    "ru": {
+      "excerpt": "Bandai WonderSwan и WonderSwan Color: сохранения, запись ввода, палитры и изображение консоли вокруг игры.",
+      "summary": "Эмулятор WonderSwan и WonderSwan Color на основе ядра Oswan, для плат с RP2350. Игры (.ws, .wsc) кладутся на SD-карту и выбираются в браузере. Если есть QSPI PSRAM, картридж загружается в неё, иначе во флеш.",
+      "highlights": [
+        "HDMI, VGA или телевизор, смотря какой файл.",
+        "Ячейки сохранения, быстрые сохранение и загрузка с геймпада; запись и воспроизведение ввода.",
+        "Вокруг игры рисуется консоль; для вертикальных игр экран поворачивается.",
+        "Своя палитра у каждого слоя, случайные цвета, для каждой игры можно запомнить свою палитру.",
+        "Звук через I2S, PWM или аппаратный AY-3-8910 с ЦАП.",
+        "Клавиатуры PS/2 и USB, геймпады NES, USB и I2C.",
+        "Частоты процессора, флеша и PSRAM меняются в меню."
+      ]
+    }
+  },
+  "screenshots": [
+    "screens/1.png"
+  ],
+  "entries": [
+    {
+      "id": "pico-wonderswan",
+      "title": "WonderSwan / WonderSwan Color",
+      "description": "WonderSwan and WonderSwan Color games from the SD card, with save states, input recording and colour palettes.",
+      "controls": "Arrows, Z: B, X: A, Enter: Start. Enter+Backspace: menu, F10: games.",
+      "cover": "cover.png",
+      "launcher": false
+    }
+  ]
+}
