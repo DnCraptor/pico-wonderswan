@@ -4,43 +4,33 @@ WonderSwan and WonderSwan Color emulator for RP2350-based MURMULATOR-compatible 
 
 The project is based on the Oswan WonderSwan emulator core and targets small standalone systems with SD/USB storage, keyboard/gamepad input and VGA, HDMI or software composite-video output.
 
-## Release targets
+## Builds
 
-The RP2350 release is built for four board families:
+A release has a file for every line of this table and every video and sound
+output in it: `<prefix>-wonderswan-<video>-<sound>-<version>.uf2`.
 
-| Prefix | Board |
-| --- | --- |
-| `m1p2` | MURMULATOR 1.x / RP2350 |
-| `m2p2` | MURMULATOR 2.0 / RP2350 |
-| `PCp2` | Olimex RP2350-PICO-PC |
-| `z0p2` | Waveshare RP2350-PiZero |
+| Prefix | Board | Chip | Video | Sound |
+| --- | --- | --- | --- | --- |
+| `m1p2` | MURMULATOR 1.x | RP2350 | HDMI, VGA, TV-SOFT | I2S, PWM, AY-3-8910 |
+| `m2p2` | MURMULATOR 2.0 | RP2350 | the same | the same |
+| `PCp2` | Olimex RP2040-PICO-PC | RP2350 | HDMI | PWM |
+| `z0p2` | Waveshare RP2350-PiZero | RP2350B | HDMI | I2S |
 
-Each board is released with three video backends:
-
-- `HDMI` - digital HDMI output;
-- `VGA` - analog VGA output;
-- `TV-SOFT` - software-generated composite TV output.
-
-And three audio backends:
-
-- `I2S` - digital I2S audio;
-- `PWM` - PWM audio;
-- `AY-3-8910` / HWAY - external hardware AY-3-8910-compatible PSG plus PCM DAC output.
-
-This gives 36 standard RP2350 release combinations.
-
-Firmware names follow the form:
-
-```text
-<board>-wonderswan-<video>-<audio>-<version>.uf2
-```
+- Video: `HDMI`, `VGA`, `TV-SOFT` (software-generated composite TV output).
+- Sound: `I2S` - TDA1387 (PCM5102A on the PiZero); `PWM` - no DAC;
+  `AY-3-8910` - HWAY, an external AY-3-8910-compatible PSG plus PCM DAC output.
+- The build type is `MinSizeRel`. As `Release` the firmware does not link: the
+  HDMI line handler grows to 5.6 KB at `-O3` and has to fit into the 4 KB of
+  SCRATCH_Y together with the core 0 stack.
+- Releases use the recorded launcher revision (`-DLAUNCHER_FOLLOW_MAIN=OFF`).
+- Obsolete and not built any more: `I2S_CS4334`.
 
 For example:
 
 ```text
-m1p2-wonderswan-HDMI-I2S-1.0.6.uf2
-m2p2-wonderswan-VGA-PWM-1.0.6.uf2
-z0p2-wonderswan-TV-SOFT-AY-3-8910-1.0.6.uf2
+m1p2-wonderswan-HDMI-I2S-1.1.9.uf2
+m2p2-wonderswan-VGA-PWM-1.1.9.uf2
+m2p2-wonderswan-TV-SOFT-AY-3-8910-1.1.9.uf2
 ```
 
 ## Storage and ROMs
@@ -223,7 +213,11 @@ VGA=ON/OFF
 SOFTTV=ON/OFF
 I2S=ON/OFF
 HWAY=ON/OFF
+CMAKE_BUILD_TYPE=MinSizeRel
 ```
+
+`HDMI`, `I2S` and `SOFTTV` are ON by default in `CMakeLists.txt`, so a build of
+another variant has to switch them OFF explicitly.
 
 Only one release video backend and one release audio backend should be selected for a particular firmware image. PWM is selected when I2S and HWAY are disabled.
 
@@ -231,10 +225,36 @@ The project currently uses Raspberry Pi Pico SDK 2.2.0 and an Arm GNU 14.2 toolc
 
 ## TODO:
 
+Not in the releases:
+
 - [ ] RP2040 builds (m1p1, m2p1, PCp1, z0p1): static RAM does not fit (overflow
   ~189 KB already before the launcher integration, 6eeac9a). Needs `.ws`-only
   mode without the WonderSwan Color tile caches (128 KB), one frame buffer
   instead of three (96 KB), cartridge SRAM in PSRAM (32 KB).
+- [ ] TV (`-DTV=ON`, hardware composite): does not link. `font_6x8` (2 KB,
+  `drivers/graphics/font6x8.h:4`) and `conv_color` (512 B,
+  `drivers/tv/tv.c:117`) are in SCRATCH_X with the 2 KB stack of core 1: 512
+  bytes too many. After that: the picture is drawn without `shift_y` and the
+  height of the buffer (`drivers/tv/tv.c:490`), so the lines below 144 come
+  from the memory behind the frame; a `.wsc` game sets all 256 colours
+  (`src/oswan/gpu.c:1539`) and the menu colours 200..215 are not put back, as
+  `hdmi_restore_ui_palette()` does it in `drivers/hdmi/hdmi.c:687`.
+- [ ] TFT (`-DTFT=ON`, ST7789 and ILI9341): hangs at power-on.
+  `boot_overclock()` (`src/main.cpp:1355`) calls `graphics_set_mode()` before
+  `graphics_init()` (`src/main.cpp:3276`), and `st7789_lcd_wait_idle()`
+  (`drivers/st7789/st7789.c:87`) waits for a PIO state machine that is not
+  started yet. After that: `.ws` games get wrong colours
+  (`drivers/st7789/st7789.c:280` cuts RGB888 to 16 bits); the window of a
+  vertical game is wrong (`drivers/st7789/st7789.c:106` never writes the high
+  bytes of the columns); the SPI clock is clk_sys / 6
+  (`drivers/st7789/st7789.c:31`), 63 MHz at 378 MHz.
+- [ ] TV and TFT have no overlays (FPS, Demo title, REC timer), no backplane
+  and no triple buffering; the menu items stay and do nothing.
+- [ ] Olimex PICO-PC with VGA and TV-SOFT: they do not build, pico-launcher
+  has only HDMI for this board. Its audio jack is PWM.
+- [ ] Waveshare RP2350-PiZero: only HDMI with I2S; `CMakeLists.txt:27` forces
+  both for this board.
+- [ ] `Release` build type: see "Builds".
 
 ## Hardware projects
 
